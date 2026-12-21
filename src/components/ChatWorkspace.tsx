@@ -170,7 +170,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [searchLookupError, setSearchLookupError] = useState<string | null>(null);
   const [draftText, setDraftText] = useState('');
   const [sendingCount, setSendingCount] = useState(0);
-  const [sendError, setSendError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedOwn, setCopiedOwn] = useState(false);
   const [peerStatusByChatId, setPeerStatusByChatId] = useState<
@@ -575,7 +574,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     let cancelled = false;
     setMessagesLoading(true);
-    setSendError(null);
     const messagesPath = `chats/${activeChatId}/messages`;
     // Subscribe to the full thread ordered by createdAt asc with zero sender/status filters
     const q = query(collection(db, 'chats', activeChatId, 'messages'), orderBy('createdAt', 'asc'));
@@ -713,16 +711,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       },
       (error) => {
         if (cancelled) return;
-        const currentPeerUid = activeThreadRef.current
-          ? resolvePeerUid(profile.uid, activeThreadRef.current, activeChatId)
-          : null;
-        const myUid = auth.currentUser?.uid || profile.uid;
-        const errCode = (error as { code?: string })?.code || 'no-code';
         setMessagesLoading(false);
-        console.error('[NR CHATS LISTEN DEBUG]', error);
-        setSendError(
-          `onSnapshot-messages | ${errCode} | chatId=${activeChatId} | myUid=${myUid} | peerUid=${currentPeerUid || 'none'}`
-        );
+        console.error('Messages listener error:', error);
       }
     );
 
@@ -1358,7 +1348,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     if (!activeThread) return;
     const activeStatus = activeChatId ? peerStatusByChatId[activeChatId] : undefined;
     if (activeStatus?.status === 'deleted' || activeStatus?.status === 'replaced') {
-      setSendError(
+      showToast(
         activeStatus.status === 'replaced'
           ? 'This account was replaced by a new account. Tap "Message New Account" below to start a fresh chat.'
           : 'This account no longer exists. Start a fresh chat using their new 10-Digit NR Virtual ID.'
@@ -1371,11 +1361,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       profile.status === 'deleted' ||
       profile.isDeleted === true
     ) {
-      setSendError('Your account has been banned or deleted by the administrator. You cannot send messages.');
+      showToast('Your account cannot send messages right now.');
       return;
     }
     if (activeThread.blockedByMe || activeThread.blockedByPeer) {
-      setSendError('Messaging is disabled for this blocked conversation.');
+      showToast('Messaging is disabled for this blocked conversation.');
       return;
     }
 
@@ -1385,20 +1375,23 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
     if (text.length > 2000) {
-      setSendError('Message is too long (maximum 2,000 characters).');
+      showToast('Message is too long (maximum 2,000 characters).');
       inputRef.current?.focus({ preventScroll: true });
       return;
     }
 
-    // Step A: Verify auth.currentUser?.uid and peerUid exist and are not equal
+    // Verify auth.currentUser?.uid and peerUid exist and are not equal
     const myUid = auth.currentUser?.uid || '';
     const targetThread = activeThread;
     const peerUid = resolvePeerUid(myUid || profile.uid, targetThread, activeChatId ?? undefined) || '';
 
     if (!myUid || !peerUid || myUid === peerUid) {
-      const debugLine = `Step A: verify-uids | invalid-uids | chatId=${activeChatId || 'none'} | myUid=${myUid || 'none'} | peerUid=${peerUid || 'none'}`;
-      console.error('[NR CHATS SEND DEBUG]', debugLine);
-      setSendError(debugLine);
+      console.error('Cannot send message: invalid participant UIDs.', {
+        chatId: activeChatId,
+        hasMyUid: Boolean(myUid),
+        hasPeerUid: Boolean(peerUid),
+      });
+      showToast('Could not send message. Please sign in and reopen the chat.');
       return;
     }
 
@@ -1434,7 +1427,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     forceNextScrollRef.current = true;
     isNearBottomRef.current = true;
-    setSendError(null);
     setDraftText('');
     if (inputRef.current) {
       inputRef.current.style.height = 'auto';
@@ -1447,21 +1439,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     setSendingCount((c) => c + 1);
 
-    // Execute strictly in order: Step A -> Step B -> Step C -> Step D
+    // Ensure parent chat doc exists BEFORE writing the message document
     sendChainRef.current = sendChainRef.current
       .then(async () => {
-        let stepName = 'Step A: verify-uids';
         try {
           if (!auth.currentUser?.uid || !peerUid || auth.currentUser.uid === peerUid) {
-            throw Object.assign(new Error('Invalid sender or recipient UID'), { code: 'invalid-uids' });
+            throw Object.assign(new Error('Sign-in required to send messages.'), {
+              code: 'unauthenticated',
+            });
           }
 
-          stepName = 'Step B: compute-chatId';
           const resolvedChatId = [myUid, peerUid].sort().join('_');
           const chatRef = doc(db, 'chats', resolvedChatId);
 
-          // Step C: Ensure parent chat doc exists BEFORE calling addDoc
-          stepName = 'Step C: setDoc-parent-chat';
           await setDoc(
             chatRef,
             {
@@ -1472,8 +1462,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             { merge: true }
           );
 
-          // Step D: Write message document directly with addDoc
-          stepName = 'Step D: addDoc-message';
           const createdRef = await addDoc(
             collection(db, 'chats', resolvedChatId, 'messages'),
             {
@@ -1496,7 +1484,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             );
           }
 
-          // Secondary metadata/preview/unhide update — isolated so failures NEVER fail Step D
+          // Secondary metadata/preview/unhide update — isolated so failures never roll back the sent message
           const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
           try {
             await setDoc(
@@ -1513,16 +1501,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               { merge: true }
             );
           } catch {
-            // Ignore secondary preview/unhide failures so Step D stays succeeded
+            // Ignore secondary preview/unhide failures
           }
         } catch (err) {
-          const code = (err as { code?: string })?.code || 'no-code';
-          const debugLine = `${stepName} | ${code} | chatId=${chatId} | myUid=${myUid} | peerUid=${peerUid}`;
-          console.error('[NR CHATS SEND DEBUG]', debugLine, err);
+          console.error('Failed to send message:', err);
           pendingMessagesRef.current.delete(tempId);
           setMessages((prev) => prev.filter((m) => m.id !== tempId));
           setDraftText((curr) => (curr ? curr : text));
-          setSendError(debugLine);
+          showToast(getFriendlyFirestoreError(err, 'Could not send message. Please try again.'));
         }
       })
       .finally(() => {
@@ -2224,16 +2210,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <div ref={endRef} className="h-1 scroll-mb-2" />
               </div>
 
-              {/* Error / 1-line Debug Banner */}
-              {sendError && (
-                <div
-                  role="alert"
-                  className="shrink-0 px-3 py-2 bg-rose-50 dark:bg-rose-950/60 border-t border-rose-200 dark:border-rose-900 font-mono text-[11px] leading-snug text-rose-700 dark:text-rose-300 break-all select-all"
-                >
-                  {sendError}
-                </div>
-              )}
-
               {/* Bottom Composer OR Deleted/Replaced Account State OR Block Banner — sticky/fixed at bottom with safe-area padding */}
               {activeChatId && peerStatusByChatId[activeChatId]?.status === 'replaced' ? (
                 <div className="px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center space-y-2.5">
@@ -2248,7 +2224,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         const statusEntry = peerStatusByChatId[activeChatId];
                         if (statusEntry?.status === 'replaced') {
                           handleStartChatWithPeer(statusEntry.newPeer).catch((err) => {
-                            setSendError(
+                            console.error('Could not start fresh chat:', err);
+                            showToast(
                               getFriendlyFirestoreError(err, 'Could not start fresh chat.')
                             );
                           });
@@ -2315,7 +2292,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     value={draftText}
                     onChange={(e) => {
                       setDraftText(e.target.value);
-                      if (sendError) setSendError(null);
                       const el = e.currentTarget;
                       el.style.height = 'auto';
                       el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
@@ -2355,7 +2331,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       {toast && (
         <div
           role="status"
-          className="fixed bottom-5 right-5 z-50 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-medium shadow-lg"
+          aria-live="polite"
+          className="pointer-events-none absolute bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.25rem))] left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 sm:max-w-sm z-50 rounded-xl bg-slate-900/95 dark:bg-slate-100/95 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-medium shadow-lg text-center sm:text-left"
         >
           {toast}
         </div>
