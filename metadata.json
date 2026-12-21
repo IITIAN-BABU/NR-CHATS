@@ -1,0 +1,6 @@
+{
+  "name": "NR CHATS",
+  "description": "End-to-end encrypted text messaging PWA using unique 10-digit virtual numbers, Firebase Authentication, and Cloud Firestore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

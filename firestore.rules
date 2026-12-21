@@ -1,0 +1,360 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Identity & Validation Helpers
+    // ---------------------------------------------------------
+    // NOTE: To change the Admin email, update the string below
+    // to match ADMIN_EMAIL in src/lib/firebaseConfig.ts.
+    function adminEmail() {
+      return 'rjmathematician0007@gmail.com';
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Strict verified-email Admin gate prevents email spoofing
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == adminEmail()
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 260
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidNrNumber(num) {
+      return num is string
+        && num.size() == 10
+        && num.matches('^[0-9]{10}$');
+    }
+
+    function isNotBlocked() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false;
+    }
+
+    // ---------------------------------------------------------
+    // Schema Validation Blueprints (synced with firebase-blueprint.json)
+    // ---------------------------------------------------------
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'nrNumber',
+          'isBlocked', 'role', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'nrNumber',
+          'isBlocked', 'role', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == uid
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && data.nrNumber is string
+        && data.nrNumber.size() <= 10
+        && data.nrNumber.matches('^([0-9]{10})?$')
+        && data.isBlocked is bool
+        && data.role is string
+        && data.role in ['user', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNumberClaim(data, nrNumber) {
+      return data.keys().hasAll(['nrNumber', 'ownerUid', 'displayName', 'claimedAt'])
+        && data.keys().hasOnly(['nrNumber', 'ownerUid', 'displayName', 'claimedAt'])
+        && data.nrNumber is string
+        && data.nrNumber == nrNumber
+        && isValidNrNumber(data.nrNumber)
+        && data.ownerUid is string
+        && data.ownerUid.size() >= 1
+        && data.ownerUid.size() <= 128
+        && data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.claimedAt is timestamp;
+    }
+
+    function isValidChatThread(data, chatId) {
+      return data.keys().hasAll([
+          'chatId', 'participantIds', 'participantNames', 'participantNumbers',
+          'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
+          'lastMessageAt', 'unreadCounts', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'chatId', 'participantIds', 'participantNames', 'participantNumbers',
+          'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
+          'lastMessageAt', 'unreadCounts', 'createdAt', 'updatedAt'
+        ])
+        && data.chatId is string
+        && data.chatId == chatId
+        && data.chatId.size() <= 260
+        && data.chatId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.participantIds is list
+        && data.participantIds.size() == 2
+        && data.participantIds[0] is string
+        && data.participantIds[1] is string
+        && data.participantIds[0].size() <= 128
+        && data.participantIds[1].size() <= 128
+        && data.participantIds[0] < data.participantIds[1]
+        && data.chatId == data.participantIds[0] + '_' + data.participantIds[1]
+        && data.participantNames is map
+        && data.participantNames.size() == 2
+        && data.participantNames.keys().hasAll(data.participantIds)
+        && data.participantNumbers is map
+        && data.participantNumbers.size() == 2
+        && data.participantNumbers.keys().hasAll(data.participantIds)
+        && data.lastMessageCiphertext is string
+        && data.lastMessageCiphertext.size() <= 2048
+        && data.lastMessageIv is string
+        && data.lastMessageIv.size() <= 64
+        && data.lastMessageSenderId is string
+        && data.lastMessageSenderId.size() <= 128
+        && data.lastMessageAt is timestamp
+        && data.unreadCounts is map
+        && data.unreadCounts.size() == 2
+        && data.unreadCounts.keys().hasAll(data.participantIds)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEncryptedMessage(data, chatId, messageId) {
+      return data.keys().hasAll([
+          'id', 'chatId', 'senderId', 'recipientId',
+          'ciphertext', 'iv', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'chatId', 'senderId', 'recipientId',
+          'ciphertext', 'iv', 'status', 'createdAt', 'readAt'
+        ])
+        && data.id is string
+        && data.id == messageId
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.chatId is string
+        && data.chatId == chatId
+        && data.chatId.size() <= 260
+        && data.senderId is string
+        && data.senderId.size() <= 128
+        && data.senderId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.recipientId is string
+        && data.recipientId.size() <= 128
+        && data.recipientId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderId != data.recipientId
+        && data.ciphertext is string
+        && data.ciphertext.size() >= 1
+        && data.ciphertext.size() <= 8192
+        && data.iv is string
+        && data.iv.size() >= 8
+        && data.iv.size() <= 64
+        && data.status is string
+        && data.status in ['sent', 'delivered', 'read']
+        && data.createdAt is timestamp
+        && (!('readAt' in data) || data.readAt is timestamp);
+    }
+
+    function isChatParticipant(chatId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/chats/$(chatId))
+        && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds;
+    }
+
+    // ---------------------------------------------------------
+    // /users/{uid} — Private Account Profiles (PII isolated)
+    // ---------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().email == request.auth.token.email
+        && incoming().isBlocked == false
+        && incoming().role == 'user'
+        && incoming().nrNumber == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Verified Admin can block/unblock or release a number
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['isBlocked', 'nrNumber', 'updatedAt']))
+          // Action 2: Owner renames displayName (cannot self-unblock or edit role)
+          || (isOwner(uid)
+            && existing().isBlocked == false
+            && incoming().isBlocked == existing().isBlocked
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          // Action 3: Owner atomically claims a unique 10-digit NR number
+          || (isOwner(uid)
+            && existing().isBlocked == false
+            && existing().nrNumber == ''
+            && isValidNrNumber(incoming().nrNumber)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['nrNumber', 'updatedAt'])
+            && getAfter(/databases/$(database)/documents/numbers/$(incoming().nrNumber)).data.ownerUid == uid)
+        );
+
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /numbers/{nrNumber} — Unique 10-Digit Number Lock Registry
+    // ---------------------------------------------------------
+    match /numbers/{nrNumber} {
+      // Single-doc lookup allows checking availability & starting chats without exposing PII
+      allow get: if isValidNrNumber(nrNumber) && isSignedIn() && (isAdmin() || isNotBlocked());
+      // Directory listing restricted strictly to verified Admin
+      allow list: if isAdmin();
+
+      // Atomic claim: must match user profile nrNumber in the same transaction/batch
+      allow create: if isValidNrNumber(nrNumber)
+        && isSignedIn()
+        && isNotBlocked()
+        && isValidNumberClaim(incoming(), nrNumber)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().claimedAt == request.time
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.nrNumber == nrNumber;
+
+      allow update: if isValidNrNumber(nrNumber)
+        && isValidNumberClaim(incoming(), nrNumber)
+        && incoming().nrNumber == existing().nrNumber
+        && incoming().claimedAt == existing().claimedAt
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'ownerUid']))
+          || (isOwner(existing().ownerUid)
+            && isNotBlocked()
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']))
+        );
+
+      // Only verified Admin can release/unassign a claimed number
+      allow delete: if isValidNrNumber(nrNumber) && isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /chats/{chatId} — Encrypted Conversation Metadata
+    // ---------------------------------------------------------
+    match /chats/{chatId} {
+      allow get: if isValidId(chatId)
+        && isSignedIn()
+        && (isAdmin() || request.auth.uid in existing().participantIds);
+
+      // Admin can count/list thread metadata for summary KPIs (no plaintext stored here)
+      // Regular users can only query threads containing their UID
+      allow list: if isAdmin()
+        || (isSignedIn() && request.auth.uid in resource.data.participantIds);
+
+      allow create: if isValidId(chatId)
+        && isSignedIn()
+        && isNotBlocked()
+        && isValidChatThread(incoming(), chatId)
+        && request.auth.uid in incoming().participantIds
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().lastMessageAt == request.time;
+
+      allow update: if isValidId(chatId)
+        && isSignedIn()
+        && isNotBlocked()
+        && request.auth.uid in existing().participantIds
+        && isValidChatThread(incoming(), chatId)
+        && incoming().chatId == existing().chatId
+        && incoming().participantIds == existing().participantIds
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'participantNames', 'participantNumbers',
+          'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
+          'lastMessageAt', 'unreadCounts', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // ---------------------------------------------------------
+      // /chats/{chatId}/messages/{messageId}
+      // Strictly participants ONLY — NOT even Admin can read or decrypt messages
+      // ---------------------------------------------------------
+      match /messages/{messageId} {
+        allow get: if isValidId(chatId)
+          && isValidId(messageId)
+          && isChatParticipant(chatId);
+
+        allow list: if isValidId(chatId)
+          && isChatParticipant(chatId);
+
+        allow create: if isValidId(chatId)
+          && isValidId(messageId)
+          && isSignedIn()
+          && isNotBlocked()
+          && isChatParticipant(chatId)
+          && isValidEncryptedMessage(incoming(), chatId, messageId)
+          && incoming().senderId == request.auth.uid
+          && incoming().recipientId in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
+          && incoming().status == 'sent'
+          && !('readAt' in incoming())
+          && incoming().createdAt == request.time;
+
+        // Only recipient can update status from sent -> delivered/read (double tick indicators)
+        allow update: if isValidId(chatId)
+          && isValidId(messageId)
+          && isSignedIn()
+          && isNotBlocked()
+          && isChatParticipant(chatId)
+          && isValidEncryptedMessage(incoming(), chatId, messageId)
+          && request.auth.uid == existing().recipientId
+          && incoming().id == existing().id
+          && incoming().chatId == existing().chatId
+          && incoming().senderId == existing().senderId
+          && incoming().recipientId == existing().recipientId
+          && incoming().ciphertext == existing().ciphertext
+          && incoming().iv == existing().iv
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'readAt'])
+          && existing().status != 'read'
+          && incoming().status in ['delivered', 'read'];
+
+        allow delete: if false;
+      }
+    }
+  }
+}

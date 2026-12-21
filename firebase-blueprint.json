@@ -1,0 +1,236 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered NR CHATS user account profile and access control state. Contains PII (email) restricted strictly to owner and verified admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "User display name shown in chats and directory."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "User email address from Firebase Authentication."
+        },
+        "nrNumber": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^([0-9]{10})?$",
+          "description": "Claimed unique 10-digit NR virtual number, or empty string before onboarding."
+        },
+        "isBlocked": {
+          "type": "boolean",
+          "description": "When true, user cannot send messages or claim numbers. Toggleable only by verified Admin."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"],
+          "description": "Account role; client creation strictly restricted to 'user'."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when account profile was created (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile update."
+        }
+      },
+      "required": ["uid", "displayName", "email", "nrNumber", "isBlocked", "role", "createdAt", "updatedAt"]
+    },
+    "NumberClaim": {
+      "title": "NumberClaim",
+      "description": "Public uniqueness registry locking each 10-digit NR virtual number to a single UID without exposing email PII.",
+      "type": "object",
+      "properties": {
+        "nrNumber": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{10}$",
+          "description": "The unique 10-digit NR virtual number matching the document ID."
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who claimed this number."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Public display name for chat lookup."
+        },
+        "claimedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the number was claimed (immutable)."
+        }
+      },
+      "required": ["nrNumber", "ownerUid", "displayName", "claimedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Two-participant conversation metadata storing only encrypted message preview ciphertext.",
+      "type": "object",
+      "properties": {
+        "chatId": {
+          "type": "string",
+          "maxLength": 260,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic chat ID formed by sorting the two participant UIDs joined with '_'."
+        },
+        "participantIds": {
+          "type": "array",
+          "description": "Strictly 2 sorted Firebase Auth UIDs belonging to this conversation."
+        },
+        "participantNames": {
+          "type": "object",
+          "description": "Map of participant UID to display name."
+        },
+        "participantNumbers": {
+          "type": "object",
+          "description": "Map of participant UID to 10-digit NR number."
+        },
+        "lastMessageCiphertext": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "AES-GCM 256-bit base64 ciphertext of the most recent message preview."
+        },
+        "lastMessageIv": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Base64 12-byte random IV for lastMessageCiphertext."
+        },
+        "lastMessageSenderId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "UID of the sender of the most recent message, or empty string."
+        },
+        "lastMessageAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest message for chat list sorting."
+        },
+        "unreadCounts": {
+          "type": "object",
+          "description": "Map of participant UID to unread message integer count."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when thread was created (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when thread metadata was last updated."
+        }
+      },
+      "required": [
+        "chatId",
+        "participantIds",
+        "participantNames",
+        "participantNumbers",
+        "lastMessageCiphertext",
+        "lastMessageIv",
+        "lastMessageSenderId",
+        "lastMessageAt",
+        "unreadCounts",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EncryptedMessage": {
+      "title": "EncryptedMessage",
+      "description": "End-to-end encrypted text message stored inside a chat subcollection. Accessible strictly to the two participants (never admin).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Message ID matching document ID."
+        },
+        "chatId": {
+          "type": "string",
+          "maxLength": 260,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent chat ID."
+        },
+        "senderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of message sender."
+        },
+        "recipientId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of message recipient."
+        },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "AES-GCM 256-bit base64 encrypted text message payload."
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "description": "Base64 12-byte random initialization vector."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["sent", "delivered", "read"],
+          "description": "Delivery/read tick status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when message was sent (immutable)."
+        },
+        "readAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when recipient read the message."
+        }
+      },
+      "required": ["id", "chatId", "senderId", "recipientId", "ciphertext", "iv", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User account profiles containing PII (email) and blocked status."
+    },
+    "/numbers/{nrNumber}": {
+      "schema": { "$ref": "#/entities/NumberClaim" },
+      "description": "Unique 10-digit virtual number claims locking each number to one UID."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Conversation threads containing only participant refs and encrypted preview."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/EncryptedMessage" },
+      "description": "Subcollection of AES-GCM encrypted text messages restricted to participants only."
+    }
+  }
+}
