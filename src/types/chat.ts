@@ -49,10 +49,12 @@ export interface ChatThread {
   participantNumbers: Record<string, string>;
   lastMessageCiphertext: string;
   lastMessageIv: string;
+  lastMessage?: string;
   lastMessageSenderId: string;
   lastMessageAt: Timestamp | null;
   unreadCounts: Record<string, number>;
   blockedBy?: string[];
+  hiddenFor?: string[];
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

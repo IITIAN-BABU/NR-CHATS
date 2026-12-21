@@ -133,8 +133,12 @@ service cloud.firestore {
 
       let isMinimalDoc =
         data.keys().hasAll(['participantIds', 'updatedAt'])
-        && data.keys().hasOnly(['chatId', 'participantIds', 'participants', 'updatedAt'])
+        && data.keys().hasOnly(['chatId', 'participantIds', 'participants', 'hiddenFor', 'lastMessage', 'lastMessageAt', 'lastMessageSenderId', 'updatedAt'])
         && (!('chatId' in data) || data.chatId == chatId)
+        && (!('hiddenFor' in data) || (data.hiddenFor is list && data.hiddenFor.size() <= 2))
+        && (!('lastMessage' in data) || (data.lastMessage is string && data.lastMessage.size() <= 2048))
+        && (!('lastMessageSenderId' in data) || (data.lastMessageSenderId is string && data.lastMessageSenderId.size() <= 128))
+        && (!('lastMessageAt' in data) || data.lastMessageAt is timestamp)
         && data.updatedAt is timestamp;
 
       let isFullDoc =
@@ -145,8 +149,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'chatId', 'participantIds', 'participants', 'participantNames', 'participantNumbers',
-          'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
-          'lastMessageAt', 'unreadCounts', 'blockedBy', 'createdAt', 'updatedAt'
+          'lastMessageCiphertext', 'lastMessageIv', 'lastMessage', 'lastMessageSenderId',
+          'lastMessageAt', 'unreadCounts', 'blockedBy', 'hiddenFor', 'createdAt', 'updatedAt'
         ])
         && data.chatId is string
         && data.chatId == chatId
@@ -163,6 +167,7 @@ service cloud.firestore {
         && data.lastMessageCiphertext.size() <= 2048
         && data.lastMessageIv is string
         && data.lastMessageIv.size() <= 64
+        && (!('lastMessage' in data) || (data.lastMessage is string && data.lastMessage.size() <= 2048))
         && data.lastMessageSenderId is string
         && data.lastMessageSenderId.size() <= 128
         && data.lastMessageAt is timestamp
@@ -170,6 +175,7 @@ service cloud.firestore {
         && data.unreadCounts.size() == 2
         && data.unreadCounts.keys().hasAll(data.participantIds)
         && (!('blockedBy' in data) || (data.blockedBy is list && data.blockedBy.size() <= 2))
+        && (!('hiddenFor' in data) || (data.hiddenFor is list && data.hiddenFor.size() <= 2))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
 
@@ -405,8 +411,8 @@ service cloud.firestore {
         && isValidBlockChange(incoming(), existing())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'chatId', 'participants', 'participantNames', 'participantNumbers',
-          'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
-          'lastMessageAt', 'unreadCounts', 'blockedBy', 'createdAt', 'updatedAt'
+          'lastMessageCiphertext', 'lastMessageIv', 'lastMessage', 'lastMessageSenderId',
+          'lastMessageAt', 'unreadCounts', 'blockedBy', 'hiddenFor', 'createdAt', 'updatedAt'
         ]);
 
       allow delete: if false;

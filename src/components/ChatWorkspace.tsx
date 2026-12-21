@@ -164,9 +164,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [threads, setThreads] = useState<DecryptedChatThread[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(true);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [pendingThread, setPendingThread] = useState<DecryptedChatThread | null>(null);
   const [messages, setMessages] = useState<DecryptedMessageView[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const [searchLookupBusy, setSearchLookupBusy] = useState(false);
+  const [searchLookupError, setSearchLookupError] = useState<string | null>(null);
   const [draftText, setDraftText] = useState('');
   const [sendingCount, setSendingCount] = useState(0);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -402,6 +405,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }
               const sortedIds = [uid, peerUid].sort();
               const resolvedChatId = getChatId(uid, peerUid);
+              // Hide conversations the user removed, unless currently opened
+              if (
+                Array.isArray(thread.hiddenFor) &&
+                thread.hiddenFor.includes(uid) &&
+                activeChatIdRef.current !== resolvedChatId
+              ) {
+                return null;
+              }
               const peerName = thread.participantNames?.[peerUid] || 'NR User';
               const peerNumber = thread.participantNumbers?.[peerUid] || '';
               const isLocked = Boolean(lockedChatsMap[resolvedChatId]);
@@ -409,15 +420,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
               const blockedByPeer = blockedBy.includes(peerUid);
 
-              const previewResult =
-                isLocked || !thread.lastMessageCiphertext
-                  ? { text: isLocked ? 'Locked chat' : 'No messages yet', ok: true }
-                  : await decryptMessageText(
-                      thread.lastMessageCiphertext,
-                      thread.lastMessageIv,
-                      resolvedChatId,
-                      sortedIds
-                    );
+              const previewResult = isLocked
+                ? { text: 'Locked chat', ok: true }
+                : thread.lastMessageCiphertext
+                ? await decryptMessageText(
+                    thread.lastMessageCiphertext,
+                    thread.lastMessageIv,
+                    resolvedChatId,
+                    sortedIds
+                  )
+                : thread.lastMessage
+                ? { text: thread.lastMessage, ok: true }
+                : { text: 'No messages yet', ok: true };
 
               return {
                 isCanonicalDoc: docSnap.id === resolvedChatId,
@@ -530,10 +544,23 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, [profile.uid, cryptoRevision, JSON.stringify(Object.keys(lockedChatsMap)), JSON.stringify(blockedUsersList)]);
 
   const activeThread = useMemo(
-    () => threads.find((t) => t.chatId === activeChatId) ?? null,
-    [threads, activeChatId]
+    () =>
+      threads.find((t) => t.chatId === activeChatId) ??
+      (pendingThread && pendingThread.chatId === activeChatId ? pendingThread : null),
+    [threads, activeChatId, pendingThread]
   );
   activeThreadRef.current = activeThread;
+
+  // Clear pendingThread once Firestore's live thread list emits it or user navigates back
+  useEffect(() => {
+    if (!activeChatId) {
+      if (pendingThread) setPendingThread(null);
+      return;
+    }
+    if (pendingThread && threads.some((t) => t.chatId === pendingThread.chatId)) {
+      setPendingThread(null);
+    }
+  }, [activeChatId, threads, pendingThread]);
 
   // Compute lock state directly from activeChatId so message subscription never stalls waiting on activeThread
   const activeIsUnlocked = activeChatId
@@ -1060,25 +1087,30 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         throw new Error('Sign-in required. Please sign in again to start a chat.');
       }
 
-      // Always fetch the live ownerUid from numbers/{nrNumber} so we never target a deleted UID
+      // Always fetch the live ownerUid from numbers/{cleanNr} so we never target a deleted UID
       let livePeer: NumberClaim = peer;
-      const digits = normalizeNrNumber(peer.nrNumber);
-      if (isValidTenDigitNumber(digits)) {
-        const liveSnap = await getDoc(doc(db, 'numbers', digits));
+      const cleanNr = (peer.nrNumber || '').replace(/\D/g, '');
+      const ownDigits = (profile.nrNumber || '').replace(/\D/g, '');
+      if (cleanNr && cleanNr === ownDigits) {
+        throw new Error('Aap apne khud ke NR ID par message nahi kar sakte.');
+      }
+      if (isValidTenDigitNumber(cleanNr)) {
+        const liveSnap = await getDoc(doc(db, 'numbers', cleanNr));
         if (!liveSnap.exists()) {
-          throw new Error(
-            'This account no longer exists. Ask them to share their new 10-Digit NR Virtual ID.'
-          );
+          throw new Error('Yeh NR ID abhi registered nahi hai.');
         }
         const liveData = liveSnap.data() as NumberClaim;
         if (liveData.isReserved) {
           throw new Error('This 10-Digit NR Virtual ID is reserved by the administrator.');
         }
-        livePeer = liveData;
+        livePeer = { ...liveData, nrNumber: liveData.nrNumber || cleanNr };
       }
 
       const peerUid = livePeer.ownerUid;
-      if (!isValidAuthUid(peerUid) || peerUid === myUid) {
+      if (peerUid === myUid) {
+        throw new Error('Aap apne khud ke NR ID par message nahi kar sakte.');
+      }
+      if (!isValidAuthUid(peerUid)) {
         throw new Error('Invalid recipient account ID. Please try searching again.');
       }
 
@@ -1086,6 +1118,42 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       const chatId = getChatId(myUid, peerUid);
       const chatRef = doc(db, 'chats', chatId);
 
+      // Immediately prepare the optimistic thread so UI switches away from the empty screen even before onSnapshot emits
+      const optimisticThread: DecryptedChatThread = {
+        chatId,
+        participantIds: sortedIds,
+        participants: sortedIds,
+        participantNames: {
+          [myUid]: profile.displayName,
+          [peerUid]: livePeer.displayName || `NR ${formatNrNumber(livePeer.nrNumber)}`,
+        },
+        participantNumbers: {
+          [myUid]: profile.nrNumber,
+          [peerUid]: livePeer.nrNumber || cleanNr,
+        },
+        lastMessageCiphertext: '',
+        lastMessageIv: '',
+        lastMessageSenderId: '',
+        lastMessageAt: null,
+        unreadCounts: {
+          [myUid]: 0,
+          [peerUid]: 0,
+        },
+        blockedBy: blockedUsersList.includes(peerUid) ? [myUid] : [],
+        createdAt: null,
+        updatedAt: null,
+        peerUid,
+        peerName: livePeer.displayName || `NR ${formatNrNumber(livePeer.nrNumber)}`,
+        peerNumber: livePeer.nrNumber || cleanNr,
+        lastMessagePreview: 'No messages yet',
+        lastMessageOk: true,
+        unreadCount: 0,
+        blockedByMe: blockedUsersList.includes(peerUid),
+        blockedByPeer: false,
+        isLocked: Boolean(lockedChatsMap[chatId]),
+      };
+
+      // Step 1: Ensure chats/{chatId} exists & unhide for both participants BEFORE opening composer
       let exists = false;
       try {
         const existing = await getDoc(chatRef);
@@ -1106,14 +1174,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const basePayload = {
           chatId,
           participantIds: sortedIds,
-          participantNames: {
-            [myUid]: profile.displayName,
-            [peerUid]: livePeer.displayName,
-          },
-          participantNumbers: {
-            [myUid]: profile.nrNumber,
-            [peerUid]: livePeer.nrNumber,
-          },
+          participantNames: optimisticThread.participantNames,
+          participantNumbers: optimisticThread.participantNumbers,
           lastMessageCiphertext: '',
           lastMessageIv: '',
           lastMessageSenderId: '',
@@ -1127,39 +1189,28 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           updatedAt: serverTimestamp(),
         };
         try {
-          await setDoc(chatRef, { ...basePayload, participants: sortedIds }, { merge: true });
-        } catch (err) {
-          console.warn('[NR CHATS] Creating chat with full+participants failed; trying minimal:', {
-            code: String((err as { code?: string })?.code ?? ''),
-            message: err instanceof Error ? err.message : String(err),
-            path: `chats/${chatId}`,
-            chatId,
-            myUid,
-            peerUid,
-          });
+          await setDoc(
+            chatRef,
+            { ...basePayload, participants: sortedIds, hiddenFor: arrayRemove(myUid, peerUid) },
+            { merge: true }
+          );
+        } catch {
           try {
-            await setDoc(chatRef, basePayload, { merge: true });
-          } catch (noParticipantsErr) {
-            console.warn('[NR CHATS] Retrying minimal chat doc bootstrap:', {
-              code: String((noParticipantsErr as { code?: string })?.code ?? ''),
-              message:
-                noParticipantsErr instanceof Error
-                  ? noParticipantsErr.message
-                  : String(noParticipantsErr),
-              path: `chats/${chatId}`,
-              chatId,
-              myUid,
-              peerUid,
-            });
-            await setDoc(
-              chatRef,
-              {
-                participantIds: sortedIds,
-                participants: sortedIds,
-                updatedAt: serverTimestamp(),
-              },
-              { merge: true }
-            );
+            await setDoc(chatRef, { ...basePayload, participants: sortedIds }, { merge: true });
+          } catch {
+            try {
+              await setDoc(chatRef, basePayload, { merge: true });
+            } catch {
+              await setDoc(
+                chatRef,
+                {
+                  participantIds: sortedIds,
+                  participants: sortedIds,
+                  updatedAt: serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
           }
         }
       } else {
@@ -1169,19 +1220,32 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             {
               participantIds: sortedIds,
               participants: sortedIds,
+              hiddenFor: arrayRemove(myUid, peerUid),
               updatedAt: serverTimestamp(),
             },
             { merge: true }
           );
-        } catch (err) {
-          console.warn('[NR CHATS] Refreshing existing chat participants skipped:', {
-            code: String((err as { code?: string })?.code ?? ''),
-            message: err instanceof Error ? err.message : String(err),
-            path: `chats/${chatId}`,
-            chatId,
-            myUid,
-            peerUid,
-          });
+        } catch {
+          try {
+            await setDoc(
+              chatRef,
+              {
+                participantIds: sortedIds,
+                participants: sortedIds,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          } catch (err) {
+            console.warn('[NR CHATS] Refreshing existing chat participants skipped:', {
+              code: String((err as { code?: string })?.code ?? ''),
+              message: err instanceof Error ? err.message : String(err),
+              path: `chats/${chatId}`,
+              chatId,
+              myUid,
+              peerUid,
+            });
+          }
         }
       }
 
@@ -1189,10 +1253,45 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         ...prev,
         [chatId]: { status: 'active' },
       }));
+      setSearchTerm('');
+      setSearchLookupError(null);
+      setPendingThread(optimisticThread);
       setActiveChatId(chatId);
       window.setTimeout(() => inputRef.current?.focus(), 60);
     },
-    [profile.displayName, profile.nrNumber, blockedUsersList]
+    [profile.displayName, profile.nrNumber, blockedUsersList, lockedChatsMap]
+  );
+
+  const handleDirectNrStart = useCallback(
+    async (rawInput: string) => {
+      const cleanNr = rawInput.replace(/\D/g, '');
+      setSearchLookupError(null);
+      if (!isValidTenDigitNumber(cleanNr)) {
+        setSearchLookupError('Please enter a complete 10-digit NR Virtual ID.');
+        return;
+      }
+      const ownDigits = (profile.nrNumber || '').replace(/\D/g, '');
+      if (cleanNr === ownDigits) {
+        setSearchLookupError('Aap apne khud ke NR ID par message nahi kar sakte.');
+        return;
+      }
+      setSearchLookupBusy(true);
+      try {
+        await handleStartChatWithPeer({
+          nrNumber: cleanNr,
+          ownerUid: '',
+          displayName: '',
+          claimedAt: null,
+        });
+      } catch (err) {
+        setSearchLookupError(
+          err instanceof Error ? err.message : getFriendlyFirestoreError(err, 'Could not open chat.')
+        );
+      } finally {
+        setSearchLookupBusy(false);
+      }
+    },
+    [profile.nrNumber, handleStartChatWithPeer]
   );
 
   // User-to-User Block / Unblock (syncs both users/{uid}.blockedUsers & chats/{chatId}.blockedBy)
@@ -1631,37 +1730,60 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
         }
 
-        // Step 4: Secondary metadata/preview update — isolated try/catch so it can NEVER break message sending
+        // Step 4: Secondary metadata/preview & unhide update — isolated try/catch so it can NEVER break message sending
         const currentPeerUnread = Number(targetThread.unreadCounts?.[peerUid] ?? 0);
+        const basePreviewUpdate = {
+          participantNames: {
+            ...targetThread.participantNames,
+            [myUid]: profile.displayName,
+          },
+          participantNumbers: {
+            ...targetThread.participantNumbers,
+            [myUid]: profile.nrNumber,
+          },
+          lastMessageCiphertext: encryptedPreview.ciphertext,
+          lastMessageIv: encryptedPreview.iv,
+          lastMessageSenderId: myUid,
+          lastMessageAt: serverTimestamp(),
+          unreadCounts: {
+            [myUid]: 0,
+            [peerUid]: currentPeerUnread + 1,
+          },
+          updatedAt: serverTimestamp(),
+        };
         try {
           await updateDoc(chatRef, {
-            participantNames: {
-              ...targetThread.participantNames,
-              [myUid]: profile.displayName,
-            },
-            participantNumbers: {
-              ...targetThread.participantNumbers,
-              [myUid]: profile.nrNumber,
-            },
-            lastMessageCiphertext: encryptedPreview.ciphertext,
-            lastMessageIv: encryptedPreview.iv,
-            lastMessageSenderId: myUid,
-            lastMessageAt: serverTimestamp(),
-            unreadCounts: {
-              [myUid]: 0,
-              [peerUid]: currentPeerUnread + 1,
-            },
-            updatedAt: serverTimestamp(),
+            ...basePreviewUpdate,
+            hiddenFor: arrayRemove(myUid, peerUid),
           });
-        } catch (previewErr) {
-          console.warn('[NR CHATS] Message saved, but secondary preview update was skipped:', {
-            code: String((previewErr as { code?: string })?.code ?? ''),
-            message: previewErr instanceof Error ? previewErr.message : String(previewErr),
-            path: `chats/${resolvedChatId}`,
-            chatId: resolvedChatId,
-            myUid,
-            peerUid,
-          });
+        } catch {
+          try {
+            await updateDoc(chatRef, basePreviewUpdate);
+          } catch (previewErr) {
+            try {
+              await setDoc(
+                chatRef,
+                {
+                  participantIds: sortedIds,
+                  lastMessage: previewSnippet,
+                  lastMessageSenderId: myUid,
+                  lastMessageAt: serverTimestamp(),
+                  hiddenFor: arrayRemove(myUid, peerUid),
+                  updatedAt: serverTimestamp(),
+                },
+                { merge: true }
+              );
+            } catch {
+              console.warn('[NR CHATS] Message saved, but secondary preview update was skipped:', {
+                code: String((previewErr as { code?: string })?.code ?? ''),
+                message: previewErr instanceof Error ? previewErr.message : String(previewErr),
+                path: `chats/${resolvedChatId}`,
+                chatId: resolvedChatId,
+                myUid,
+                peerUid,
+              });
+            }
+          }
         }
       })
       .catch((err) => {
@@ -1707,14 +1829,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       });
   };
 
+  const searchCleanNr = useMemo(() => searchTerm.replace(/\D/g, ''), [searchTerm]);
+
   const filteredThreads = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return threads;
     return threads.filter(
       (t) =>
-        t.peerName.toLowerCase().includes(q) || t.peerNumber.includes(q.replace(/\s+/g, ''))
+        t.peerName.toLowerCase().includes(q) ||
+        (searchCleanNr.length > 0 &&
+          t.peerNumber.replace(/\D/g, '').includes(searchCleanNr))
     );
-  }, [threads, searchTerm]);
+  }, [threads, searchTerm, searchCleanNr]);
 
   const messageGroups = useMemo(() => {
     const groups: { label: string; items: DecryptedMessageView[] }[] = [];
@@ -1846,16 +1972,55 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
           {/* Search & Viewport Switcher */}
           <div className="px-3.5 pt-3 pb-2 space-y-2 shrink-0">
-            <div className="relative">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (searchCleanNr.length === 10) {
+                  handleDirectNrStart(searchTerm);
+                }
+              }}
+              className="relative"
+            >
               <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
               <input
                 type="search"
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => {
+                  setSearchTerm(e.target.value);
+                  setSearchLookupError(null);
+                }}
                 placeholder="Search name or 10-Digit NR Virtual ID"
                 className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-9 pr-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
               />
-            </div>
+            </form>
+            {searchCleanNr.length === 10 && (
+              <button
+                type="button"
+                disabled={searchLookupBusy}
+                onClick={() => handleDirectNrStart(searchTerm)}
+                className="w-full flex items-center justify-between gap-2 rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/70 px-3.5 py-2.5 text-left transition-colors disabled:opacity-60"
+              >
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    {searchLookupBusy ? 'Opening NR ID...' : 'Tap to start chat'}
+                  </p>
+                  <p className="font-mono text-xs font-semibold tabular-nums text-slate-900 dark:text-white truncate">
+                    {formatNrNumber(searchCleanNr)}
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white shrink-0">
+                  Start Chat
+                </span>
+              </button>
+            )}
+            {searchLookupError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-[11px] font-medium text-rose-700 dark:text-rose-300"
+              >
+                {searchLookupError}
+              </p>
+            )}
             {!isForcedMobile && (
               <div className="hidden sm:flex items-center justify-between px-0.5">
                 <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
