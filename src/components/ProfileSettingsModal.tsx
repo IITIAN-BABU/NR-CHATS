@@ -520,7 +520,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 </div>
 
                 <div className="flex items-center justify-between gap-3">
-                  <PWAInstallButton />
+                  <PWAInstallButton label="Download App Now" />
                   {isAdmin && onOpenAdmin && (
                     <button
                       type="button"

@@ -55,7 +55,8 @@ service cloud.firestore {
     function isActiveUser() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false
+        && (!('isBlocked' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false)
         && (!('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
             || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active')
         && (!('isDeleted' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)

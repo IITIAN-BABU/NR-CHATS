@@ -119,41 +119,84 @@ export function playNotificationSound(): void {
 }
 
 /**
- * Displays a browser/PWA notification banner when permission is granted.
+ * Displays a native system/PWA notification via serviceWorkerRegistration.showNotification
+ * (with fallback to `new Notification(...)`). Fully wrapped in try/catch so unsupported
+ * or blocked environments never throw errors.
  */
 export function showBrowserNotification(
   title: string,
   body: string,
-  tag?: string,
+  chatId?: string,
   onClick?: () => void
 ): void {
   if (getNotificationPermission() !== 'granted') return;
+
+  const options: NotificationOptions & { renotify?: boolean } = {
+    body,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag: chatId || 'nr-chats-message',
+    renotify: true,
+    data: { chatId: chatId || '' },
+  };
+
+  const fallbackNewNotification = () => {
+    try {
+      const notification = new Notification(title, options);
+      notification.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // Ignore focus errors
+        }
+        try {
+          onClick?.();
+        } catch {
+          // Ignore callback errors
+        }
+        try {
+          notification.close();
+        } catch {
+          // Ignore close errors
+        }
+      };
+
+      window.setTimeout(() => {
+        try {
+          notification.close();
+        } catch {
+          // Ignore close errors
+        }
+      }, 5000);
+    } catch {
+      // Silently ignore environments blocking direct Notification constructor
+    }
+  };
+
   try {
-    const notification = new Notification(title, {
-      body,
-      icon: '/pwa-192x192.png',
-      badge: '/pwa-192x192.png',
-      tag,
-    });
-
-    notification.onclick = () => {
-      try {
-        window.focus();
-      } catch {
-        // Ignore
-      }
-      onClick?.();
-      notification.close();
-    };
-
-    window.setTimeout(() => {
-      try {
-        notification.close();
-      } catch {
-        // Ignore
-      }
-    }, 5000);
+    if (
+      typeof navigator !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      navigator.serviceWorker
+    ) {
+      navigator.serviceWorker
+        .getRegistration()
+        .then((registration) => {
+          if (registration && typeof registration.showNotification === 'function') {
+            return registration.showNotification(title, options);
+          }
+          fallbackNewNotification();
+          return undefined;
+        })
+        .catch(() => {
+          fallbackNewNotification();
+        });
+      return;
+    }
   } catch {
-    // Silently ignore browsers requiring service-worker-only Notification constructor
+    // Fall through to standard Notification API
   }
+
+  fallbackNewNotification();
 }
+

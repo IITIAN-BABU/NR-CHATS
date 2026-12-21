@@ -1,54 +1,96 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+export type InstallOutcome = 'accepted' | 'dismissed' | 'unavailable' | 'installed';
+
+function detectStandaloneMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return (
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const deferredPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
+  const [isInstalled, setIsInstalled] = useState<boolean>(() => detectStandaloneMode());
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    setIsInstalled(isStandalone);
-
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(userAgent));
+    try {
+      setIsInstalled(detectStandaloneMode());
+      const userAgent = window.navigator.userAgent.toLowerCase();
+      setIsIOS(/iphone|ipad|ipod/.test(userAgent));
+    } catch {
+      // Safe no-op in restricted webviews
+    }
 
     const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+      try {
+        e.preventDefault();
+        const promptEvent = e as BeforeInstallPromptEvent;
+        deferredPromptRef.current = promptEvent;
+        setDeferredPrompt(promptEvent);
+      } catch {
+        // Ignore if browser rejects preventDefault
+      }
     };
 
     const handleAppInstalled = () => {
-      setIsInstalled(true);
+      deferredPromptRef.current = null;
       setDeferredPrompt(null);
+      setIsInstalled(true);
     };
 
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
+    try {
+      window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+      window.addEventListener('appinstalled', handleAppInstalled);
+    } catch {
+      // Ignore event binding errors
+    }
 
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
+      try {
+        window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+        window.removeEventListener('appinstalled', handleAppInstalled);
+      } catch {
+        // Ignore cleanup errors
+      }
     };
   }, []);
 
-  const install = async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
+  const install = useCallback(async (): Promise<InstallOutcome> => {
+    if (isInstalled || detectStandaloneMode()) {
       setIsInstalled(true);
-      setDeferredPrompt(null);
-      return true;
+      return 'installed';
     }
-    return false;
-  };
+    const promptEvent = deferredPromptRef.current ?? deferredPrompt;
+    if (!promptEvent) {
+      return 'unavailable';
+    }
+    try {
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      deferredPromptRef.current = null;
+      setDeferredPrompt(null);
+      if (outcome === 'accepted') {
+        setIsInstalled(true);
+        return 'accepted';
+      }
+      return 'dismissed';
+    } catch {
+      return 'unavailable';
+    }
+  }, [deferredPrompt, isInstalled]);
 
   return {
     isInstallable: Boolean(deferredPrompt),
