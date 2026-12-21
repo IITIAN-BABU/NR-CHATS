@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { sendEmailVerification } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getCountFromServer,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   runTransaction,
@@ -107,6 +109,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     type: 'block' | 'unblock' | 'release' | 'delete';
     user: UserProfile;
   } | null>(null);
+  const [clearRelatedOnDelete, setClearRelatedOnDelete] = useState(true);
+  const [dismissedReportIds, setDismissedReportIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`nr_chats_admin_dismissed_reports_${currentUser.uid}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [verifySending, setVerifySending] = useState(false);
 
@@ -184,6 +196,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const persistDismissedReportIds = useCallback(
+    (nextIds: string[]) => {
+      setDismissedReportIds(nextIds);
+      try {
+        localStorage.setItem(
+          `nr_chats_admin_dismissed_reports_${currentUser.uid}`,
+          JSON.stringify(nextIds.slice(-500))
+        );
+      } catch {
+        // Ignore storage quota issues
+      }
+    },
+    [currentUser.uid]
+  );
+
+  const loadChatsCount = useCallback(async () => {
+    if (!emailVerified) return;
+    try {
+      const chatsCountSnap = await getCountFromServer(collection(db, 'chats'));
+      setChatThreadsCount(chatsCountSnap.data().count);
+    } catch (err) {
+      console.warn('[NR CHATS] Admin chats count refresh skipped:', err);
+    }
+  }, [emailVerified]);
+
   const loadAdminData = useCallback(
     async (isManual = false) => {
       if (!emailVerified) {
@@ -202,10 +239,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           getDocs(query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(150))),
         ]);
 
-        setUsers(usersSnap.docs.map((d) => d.data() as UserProfile));
+        setUsers(
+          usersSnap.docs.map((d) => {
+            const data = d.data() as UserProfile;
+            return { ...data, uid: data.uid || d.id };
+          })
+        );
         setClaimedNumbersCount(numbersCountSnap.data().count);
         setChatThreadsCount(chatsCountSnap.data().count);
-        setReports(reportsSnap.docs.map((d) => d.data() as AbuseReport));
+        setReports(
+          reportsSnap.docs.map((d) => {
+            const data = d.data() as AbuseReport;
+            return { ...data, id: data.id || d.id };
+          })
+        );
       } catch (err) {
         const friendly = handleFirestoreError(err, OperationType.LIST, 'users');
         setNotice({ text: friendly, tone: 'error' });
@@ -217,9 +264,70 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [emailVerified]
   );
 
+  // Live Firestore listeners so deletions, bans, Virtual ID changes, and reports sync immediately
   useEffect(() => {
-    loadAdminData();
-  }, [loadAdminData]);
+    if (!emailVerified) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    setNotice(null);
+    loadChatsCount();
+
+    const usersQuery = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200));
+    const reportsQuery = query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(150));
+    const numbersQuery = query(collection(db, 'numbers'), limit(500));
+
+    const unsubUsers = onSnapshot(
+      usersQuery,
+      (snapshot) => {
+        setUsers(
+          snapshot.docs.map((d) => {
+            const data = d.data() as UserProfile;
+            return { ...data, uid: data.uid || d.id };
+          })
+        );
+        setLoading(false);
+      },
+      (error) => {
+        setLoading(false);
+        const friendly = handleFirestoreError(error, OperationType.LIST, 'users');
+        setNotice({ text: friendly, tone: 'error' });
+      }
+    );
+
+    const unsubReports = onSnapshot(
+      reportsQuery,
+      (snapshot) => {
+        setReports(
+          snapshot.docs.map((d) => {
+            const data = d.data() as AbuseReport;
+            return { ...data, id: data.id || d.id };
+          })
+        );
+      },
+      (error) => {
+        console.warn('[NR CHATS] Admin reports live listener error:', error);
+      }
+    );
+
+    const unsubNumbers = onSnapshot(
+      numbersQuery,
+      (snapshot) => {
+        setClaimedNumbersCount(snapshot.size);
+      },
+      (error) => {
+        console.warn('[NR CHATS] Admin numbers live listener error:', error);
+      }
+    );
+
+    return () => {
+      unsubUsers();
+      unsubReports();
+      unsubNumbers();
+    };
+  }, [emailVerified, loadChatsCount]);
 
   const handleToggleBlock = async (target: UserProfile, nextBlocked: boolean) => {
     setBusyId(target.uid);
@@ -279,46 +387,138 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleDeleteUser = async (target: UserProfile) => {
+  const clearReportsForIds = async (targetReports: AbuseReport[]) => {
+    if (targetReports.length === 0) return { deletedCount: 0, dismissedCount: 0 };
+    let deletedCount = 0;
+    const toDismissLocally: string[] = [];
+
+    try {
+      const batch = writeBatch(db);
+      targetReports.forEach((r) => {
+        batch.delete(doc(db, 'reports', r.id));
+      });
+      await batch.commit();
+      deletedCount = targetReports.length;
+    } catch (err) {
+      console.warn('[NR CHATS] Could not delete report docs; dismissing from Admin view:', err);
+      toDismissLocally.push(...targetReports.map((r) => r.id));
+    }
+
+    const removedIds = new Set(targetReports.map((r) => r.id));
+    setReports((prev) => prev.filter((r) => !removedIds.has(r.id)));
+    if (toDismissLocally.length > 0) {
+      const nextDismissed = Array.from(new Set([...dismissedReportIds, ...toDismissLocally]));
+      persistDismissedReportIds(nextDismissed);
+    }
+
+    return { deletedCount, dismissedCount: toDismissLocally.length };
+  };
+
+  const handleDeleteUser = async (target: UserProfile, clearRelated: boolean) => {
+    if (target.uid === currentUser.uid || isAdminEmail(target.email)) {
+      setNotice({ text: 'The primary Admin account cannot be deleted.', tone: 'error' });
+      setConfirmAction(null);
+      return;
+    }
+
     setBusyId(target.uid);
     setConfirmAction(null);
     setNotice(null);
     try {
       const previousNumber = target.nrNumber;
       const batch = writeBatch(db);
+      batch.delete(doc(db, 'users', target.uid));
       if (previousNumber) {
         batch.delete(doc(db, 'numbers', previousNumber));
       }
-      batch.update(doc(db, 'users', target.uid), {
-        isDeleted: true,
-        isBlocked: true,
-        nrNumber: '',
-        deletedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
       await batch.commit();
 
-      setUsers((prev) =>
-        prev.map((u) =>
-          u.uid === target.uid
-            ? { ...u, isDeleted: true, isBlocked: true, nrNumber: '' }
-            : u
-        )
-      );
+      // Immediately remove from React state before/alongside the live onSnapshot update
+      setUsers((prev) => prev.filter((u) => u.uid !== target.uid));
       if (previousNumber) {
         setClaimedNumbersCount((c) => Math.max(0, c - 1));
       }
+      if (manageIdUser?.uid === target.uid) {
+        closeManageIdModal();
+      }
+
+      let clearedText = '';
+      if (clearRelated) {
+        const relatedReports = reports.filter(
+          (r) => r.reportedUid === target.uid || r.reporterUid === target.uid
+        );
+        if (relatedReports.length > 0) {
+          await clearReportsForIds(relatedReports);
+          clearedText = ` and cleared ${relatedReports.length} related report${
+            relatedReports.length === 1 ? '' : 's'
+          }`;
+        }
+        if (auditTarget?.uid === target.uid) {
+          closeAuditModal();
+        }
+      }
+
       setNotice({
-        text: `Deleted profile & revoked access for ${target.displayName}${
-          previousNumber ? ` (reclaimed ${formatNrNumber(previousNumber)})` : ''
-        }.`,
+        text: `Deleted ${target.displayName}'s ID${
+          previousNumber ? ` (removed Virtual ID ${formatNrNumber(previousNumber)})` : ''
+        }${clearedText}. Immutable chat messages remain untouched.`,
         tone: 'success',
       });
     } catch (err) {
-      const friendly = handleFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`);
+      const friendly = handleFirestoreError(err, OperationType.DELETE, `users/${target.uid}`);
       setNotice({ text: friendly, tone: 'error' });
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleDismissReport = async (report: AbuseReport) => {
+    setBusyId(report.id);
+    setNotice(null);
+    try {
+      let deletedRemote = true;
+      try {
+        await deleteDoc(doc(db, 'reports', report.id));
+      } catch (err) {
+        deletedRemote = false;
+        console.warn('[NR CHATS] Report delete skipped; dismissing from Admin view:', err);
+      }
+
+      setReports((prev) => prev.filter((r) => r.id !== report.id));
+      if (!deletedRemote) {
+        const nextDismissed = Array.from(new Set([...dismissedReportIds, report.id]));
+        persistDismissedReportIds(nextDismissed);
+      }
+
+      setNotice({
+        text: deletedRemote
+          ? 'Report cleared from Moderation view. Chat messages were not modified.'
+          : 'Report dismissed from this Admin view. Chat messages were not modified.',
+        tone: 'success',
+      });
+    } catch (err) {
+      const friendly = handleFirestoreError(err, OperationType.DELETE, `reports/${report.id}`);
+      setNotice({ text: friendly, tone: 'error' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleClearOrphanedReports = async (targetReports: AbuseReport[]) => {
+    if (targetReports.length === 0) return;
+    setRefreshing(true);
+    setNotice(null);
+    try {
+      const { deletedCount, dismissedCount } = await clearReportsForIds(targetReports);
+      setNotice({
+        text:
+          dismissedCount > 0 && deletedCount === 0
+            ? `Dismissed ${dismissedCount} report${dismissedCount === 1 ? '' : 's'} from this Admin view. Chat messages remain untouched.`
+            : `Cleared ${deletedCount} related report${deletedCount === 1 ? '' : 's'}. Chat messages remain untouched.`,
+        tone: 'success',
+      });
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -578,14 +778,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [users]
   );
 
+  const userIdSet = useMemo(() => new Set(users.map((u) => u.uid)), [users]);
+  const dismissedReportSet = useMemo(() => new Set(dismissedReportIds), [dismissedReportIds]);
+
+  const visibleReports = useMemo(
+    () => reports.filter((r) => !dismissedReportSet.has(r.id)),
+    [reports, dismissedReportSet]
+  );
+
+  const orphanedReports = useMemo(
+    () =>
+      loading
+        ? []
+        : visibleReports.filter(
+            (r) => !userIdSet.has(r.reportedUid) || (Boolean(r.reporterUid) && !userIdSet.has(r.reporterUid))
+          ),
+    [loading, visibleReports, userIdSet]
+  );
+
   const filteredReports = useMemo(() => {
-    return reports.filter((r) => {
+    return visibleReports.filter((r) => {
       if (reportFilter !== 'all' && r.status !== reportFilter) return false;
       return true;
     });
-  }, [reports, reportFilter]);
+  }, [visibleReports, reportFilter]);
 
-  const openReportsCount = reports.filter((r) => r.status === 'open').length;
+  const openReportsCount = visibleReports.filter((r) => r.status === 'open').length;
   const activeCount = users.filter((u) => !u.isBlocked && !u.isDeleted).length;
   const bannedCount = users.filter((u) => u.isBlocked && !u.isDeleted).length;
   const deletedCount = users.filter((u) => u.isDeleted).length;
@@ -965,39 +1183,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       </button>
 
                                       {!user.isDeleted && (
-                                        <>
-                                          <button
-                                            type="button"
-                                            disabled={isBusy}
-                                            onClick={() =>
-                                              setConfirmAction({
-                                                type: user.isBlocked ? 'unblock' : 'block',
-                                                user,
-                                              })
-                                            }
-                                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                                              user.isBlocked
-                                                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                                : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950'
-                                            }`}
-                                          >
-                                            <ShieldCheck className="h-3 w-3" />
-                                            <span>{user.isBlocked ? 'Unban' : 'Ban'}</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            disabled={isBusy}
-                                            onClick={() =>
-                                              setConfirmAction({ type: 'delete', user })
-                                            }
-                                            title="Delete profile & revoke access"
-                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 transition-colors"
-                                          >
-                                            <Trash2 className="h-3 w-3" />
-                                            <span>Delete</span>
-                                          </button>
-                                        </>
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() =>
+                                            setConfirmAction({
+                                              type: user.isBlocked ? 'unblock' : 'block',
+                                              user,
+                                            })
+                                          }
+                                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                                            user.isBlocked
+                                              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                              : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950'
+                                          }`}
+                                        >
+                                          <ShieldCheck className="h-3 w-3" />
+                                          <span>{user.isBlocked ? 'Unban' : 'Ban'}</span>
+                                        </button>
                                       )}
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => {
+                                          setClearRelatedOnDelete(true);
+                                          setConfirmAction({ type: 'delete', user });
+                                        }}
+                                        title="Delete users/{uid} and Virtual ID from Admin list"
+                                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 transition-colors"
+                                      >
+                                        <Trash2 className="h-3 w-3" />
+                                        <span>Delete</span>
+                                      </button>
                                     </>
                                   ) : (
                                     <span className="text-xs text-slate-400 px-2">Admin</span>
@@ -1043,21 +1260,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         accounts on demand.
                       </p>
                     </div>
-                    <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 self-start sm:self-auto">
-                      {(['all', 'open', 'resolved'] as const).map((f) => (
+                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                      {orphanedReports.length > 0 && (
                         <button
-                          key={f}
                           type="button"
-                          onClick={() => setReportFilter(f)}
-                          className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
-                            reportFilter === f
-                              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                          }`}
+                          disabled={refreshing}
+                          onClick={() => handleClearOrphanedReports(orphanedReports)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 transition-colors"
                         >
-                          {f}
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Clear Deleted-User Reports ({orphanedReports.length})</span>
                         </button>
-                      ))}
+                      )}
+                      <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+                        {(['all', 'open', 'resolved'] as const).map((f) => (
+                          <button
+                            key={f}
+                            type="button"
+                            onClick={() => setReportFilter(f)}
+                            className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
+                              reportFilter === f
+                                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
+                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                            }`}
+                          >
+                            {f}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
 
@@ -1095,8 +1325,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors"
                               >
                                 <td className="px-5 py-3.5 whitespace-nowrap">
-                                  <p className="font-medium text-slate-900 dark:text-white text-sm">
-                                    {report.reportedName || targetUser?.displayName || 'NR User'}
+                                  <p className="font-medium text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
+                                    <span>
+                                      {report.reportedName || targetUser?.displayName || 'NR User'}
+                                    </span>
+                                    {!targetUser && !loading && (
+                                      <span className="text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                                        (Removed ID)
+                                      </span>
+                                    )}
                                   </p>
                                   <p className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                                     {report.reportedNrNumber
@@ -1165,6 +1402,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                                     >
                                       {report.status === 'resolved' ? 'Reopen' : 'Resolve'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleDismissReport(report)}
+                                      title="Clear report entry without touching chat messages"
+                                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50"
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                      <span>Dismiss</span>
                                     </button>
                                     {targetUser &&
                                       !isAdminEmail(targetUser.email) &&
@@ -1236,11 +1483,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     confirmAction.user.nrNumber
                   )} from ${confirmAction.user.displayName} and clears their assigned ID so you can reassign or lock it.`
                 : confirmAction.type === 'delete'
-                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be marked deleted, immediately signed out, blocked from all reads and writes, and their 10-Digit NR Virtual ID will be reclaimed.`
+                ? `This deletes ${confirmAction.user.displayName}'s profile (${confirmAction.user.email})${
+                    confirmAction.user.nrNumber
+                      ? ` and Virtual ID ${formatNrNumber(confirmAction.user.nrNumber)}`
+                      : ''
+                  } from Firestore and removes it immediately from the Admin list. Immutable chat messages are never modified.`
                 : confirmAction.type === 'block'
                 ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be signed out immediately and blocked from reading or sending messages until unbanned.`
                 : `${confirmAction.user.displayName} will be able to sign in and send messages again.`}
             </p>
+            {confirmAction.type === 'delete' && (
+              <label className="mt-4 flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={clearRelatedOnDelete}
+                  onChange={(e) => setClearRelatedOnDelete(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>
+                  Also clear/dismiss related report &amp; audit entries in the Admin view (chat
+                  messages stay intact).
+                </span>
+              </label>
+            )}
             <div className="mt-6 flex items-center justify-end gap-2.5">
               <button
                 type="button"
@@ -1255,7 +1520,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   if (confirmAction.type === 'release') {
                     handleReclaimNumber(confirmAction.user);
                   } else if (confirmAction.type === 'delete') {
-                    handleDeleteUser(confirmAction.user);
+                    handleDeleteUser(confirmAction.user, clearRelatedOnDelete);
                   } else {
                     handleToggleBlock(confirmAction.user, confirmAction.type === 'block');
                   }
@@ -1269,7 +1534,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {confirmAction.type === 'release'
                   ? 'Reclaim ID'
                   : confirmAction.type === 'delete'
-                  ? 'Delete & Revoke'
+                  ? 'Delete User ID'
                   : confirmAction.type === 'block'
                   ? 'Ban User'
                   : 'Unban User'}
@@ -1477,9 +1742,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
 
-            <div className="px-4 sm:px-6 py-2.5 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 text-[11px] text-amber-900 dark:text-amber-200 shrink-0">
-              Read-only moderation view. Default-key AES-GCM messages are decoded strictly for
-              safety review; custom-passphrase messages cannot be read by Admin.
+            <div className="px-4 sm:px-6 py-2.5 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 text-[11px] text-amber-900 dark:text-amber-200 shrink-0 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Read-only moderation view. Default-key AES-GCM messages are decoded strictly for
+                safety review; custom-passphrase messages cannot be read by Admin.
+              </span>
+              {visibleReports.some(
+                (r) => r.reportedUid === auditTarget.uid || r.reporterUid === auditTarget.uid
+              ) && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const related = visibleReports.filter(
+                      (r) => r.reportedUid === auditTarget.uid || r.reporterUid === auditTarget.uid
+                    );
+                    await handleClearOrphanedReports(related);
+                    closeAuditModal();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors shrink-0"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Clear Related Reports</span>
+                </button>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto nr-scroll p-4 sm:p-6">
