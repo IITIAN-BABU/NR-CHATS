@@ -39,9 +39,7 @@ import {
 import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import {
   decryptMessageText,
-  encryptMessageText,
   getChatId,
-  getSavedChatPassphrase,
   isValidAuthUid,
   resolvePeerUid,
 } from '../lib/crypto';
@@ -219,7 +217,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     Map<string, { chatId: string; view: DecryptedMessageView; localOrderMs: number }>
   >(new Map());
   const activeThreadRef = useRef<DecryptedChatThread | null>(null);
-  const messageSchemaModeRef = useRef<'both' | 'recipientOnly' | 'receiverOnly'>('both');
 
   // Track whether this browser tab / PWA window is currently visible
   const [isTabActive, setIsTabActive] = useState<boolean>(() =>
@@ -720,13 +717,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           ? resolvePeerUid(profile.uid, activeThreadRef.current, activeChatId)
           : null;
         const myUid = auth.currentUser?.uid || profile.uid;
+        const errCode = (error as { code?: string })?.code || 'no-code';
         setMessagesLoading(false);
-        const friendly = handleFirestoreError(error, OperationType.LIST, messagesPath, {
-          chatId: activeChatId,
-          myUid,
-          peerUid: currentPeerUid,
-        });
-        setSendError(friendly);
+        console.error('[NR CHATS LISTEN DEBUG]', error);
+        setSendError(
+          `onSnapshot-messages | ${errCode} | chatId=${activeChatId} | myUid=${myUid} | peerUid=${currentPeerUid || 'none'}`
+        );
       }
     );
 
@@ -1369,10 +1365,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       );
       return;
     }
-    if (!auth.currentUser) {
-      setSendError('Sign-in required. Please sign in again to send messages.');
-      return;
-    }
     if (
       profile.isBlocked === true ||
       profile.status === 'banned' ||
@@ -1398,44 +1390,34 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
 
+    // Step A: Verify auth.currentUser?.uid and peerUid exist and are not equal
     const myUid = auth.currentUser?.uid || '';
-    if (!isValidAuthUid(myUid)) {
-      setSendError('Sign-in required. Please sign in again to send messages.');
-      return;
-    }
-
     const targetThread = activeThread;
-    const peerUid = resolvePeerUid(myUid, targetThread, activeChatId ?? undefined);
-    if (!peerUid || !isValidAuthUid(peerUid) || peerUid === myUid) {
-      console.error('[NR CHATS] Refusing to send message with invalid peerUid:', {
-        path: activeChatId ? `chats/${activeChatId}/messages` : 'chats',
-        chatId: activeChatId,
-        myUid,
-        peerUid,
-        targetThread,
-      });
-      setSendError('Could not identify the recipient account ID. Please reopen this chat.');
+    const peerUid = resolvePeerUid(myUid || profile.uid, targetThread, activeChatId ?? undefined) || '';
+
+    if (!myUid || !peerUid || myUid === peerUid) {
+      const debugLine = `Step A: verify-uids | invalid-uids | chatId=${activeChatId || 'none'} | myUid=${myUid || 'none'} | peerUid=${peerUid || 'none'}`;
+      console.error('[NR CHATS SEND DEBUG]', debugLine);
+      setSendError(debugLine);
       return;
     }
 
+    // Step B: Compute chatId = [myUid, peerUid].sort().join('_')
     const sortedIds = [myUid, peerUid].sort();
-    const resolvedChatId = getChatId(myUid, peerUid);
-    if (activeChatId !== resolvedChatId) {
-      setActiveChatId(resolvedChatId);
+    const chatId = getChatId(myUid, peerUid);
+    if (activeChatId !== chatId) {
+      setActiveChatId(chatId);
     }
 
-    // Create doc ref & optimistic pending entry synchronously so the bubble appears immediately
-    // and never vanishes while serverTimestamp() is resolving.
-    const messageRef = doc(collection(db, 'chats', resolvedChatId, 'messages'));
+    // Optimistic pending entry so the bubble shows immediately without blinking/blurring
+    const tempId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const localOrderMs = Date.now();
     const optimisticMsg: DecryptedMessageView = {
-      id: messageRef.id,
-      chatId: resolvedChatId,
+      id: tempId,
+      chatId,
       senderId: myUid,
       recipientId: peerUid,
       receiverId: peerUid,
-      ciphertext: '',
-      iv: '',
       text,
       status: 'sent',
       createdAt: null,
@@ -1443,12 +1425,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       decryptedOk: true,
     };
 
-    pendingMessagesRef.current.set(messageRef.id, {
-      chatId: resolvedChatId,
+    pendingMessagesRef.current.set(tempId, {
+      chatId,
       view: optimisticMsg,
       localOrderMs,
     });
-    setMessages((prev) => (prev.some((m) => m.id === messageRef.id) ? prev : [...prev, optimisticMsg]));
+    setMessages((prev) => (prev.some((m) => m.id === tempId) ? prev : [...prev, optimisticMsg]));
 
     forceNextScrollRef.current = true;
     isNearBottomRef.current = true;
@@ -1465,363 +1447,82 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     setSendingCount((c) => c + 1);
 
-    // Chain outgoing writes sequentially so rapid Enter/Send taps preserve order without blocking typing
+    // Execute strictly in order: Step A -> Step B -> Step C -> Step D
     sendChainRef.current = sendChainRef.current
       .then(async () => {
-        const chatRef = doc(db, 'chats', resolvedChatId);
-        // Step 1: Ensure chats/{chatId} exists with participantIds & participants BEFORE writing any message
-        let chatExists = false;
-        let chatCheckDenied = false;
+        let stepName = 'Step A: verify-uids';
         try {
-          const existingChatSnap = await getDoc(chatRef);
-          chatExists = existingChatSnap.exists();
-        } catch (getChatErr) {
-          const getCode = String((getChatErr as { code?: string })?.code ?? '');
-          const getMsg = getChatErr instanceof Error ? getChatErr.message : String(getChatErr);
-          console.warn('[NR CHATS] Could not read parent chat doc before send; will ensure it via setDoc:', {
-            code: getCode,
-            message: getMsg,
-            path: `chats/${resolvedChatId}`,
-            chatId: resolvedChatId,
-            myUid,
-            peerUid,
-          });
-          chatCheckDenied = getCode === 'permission-denied';
-          chatExists = false;
-        }
-
-        const fullParentPayload = {
-          chatId: resolvedChatId,
-          participantIds: sortedIds,
-          participantNames: {
-            [myUid]: profile.displayName,
-            [peerUid]: targetThread.peerName || 'NR User',
-          },
-          participantNumbers: {
-            [myUid]: profile.nrNumber,
-            [peerUid]: targetThread.peerNumber || '',
-          },
-          lastMessageCiphertext: '',
-          lastMessageIv: '',
-          lastMessageSenderId: '',
-          lastMessageAt: serverTimestamp(),
-          unreadCounts: {
-            [myUid]: 0,
-            [peerUid]: 0,
-          },
-          blockedBy: blockedUsersList.includes(peerUid) ? [myUid] : [],
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-
-        const minimalParentPayload = {
-          participantIds: sortedIds,
-          participants: sortedIds,
-          updatedAt: serverTimestamp(),
-        };
-
-        if (!chatExists) {
-          if (chatCheckDenied) {
-            try {
-              await setDoc(chatRef, minimalParentPayload, { merge: true });
-            } catch {
-              try {
-                await setDoc(chatRef, { ...fullParentPayload, participants: sortedIds }, { merge: true });
-              } catch (fullErr) {
-                console.warn('[NR CHATS] Retrying parent chat create without optional participants:', {
-                  code: String((fullErr as { code?: string })?.code ?? ''),
-                  message: fullErr instanceof Error ? fullErr.message : String(fullErr),
-                  path: `chats/${resolvedChatId}`,
-                  chatId: resolvedChatId,
-                  myUid,
-                  peerUid,
-                });
-                await setDoc(chatRef, fullParentPayload, { merge: true });
-              }
-            }
-          } else {
-            try {
-              await setDoc(chatRef, { ...fullParentPayload, participants: sortedIds }, { merge: true });
-            } catch (parentCreateErr) {
-              console.warn('[NR CHATS] Parent chat create with full+participants failed; retrying:', {
-                code: String((parentCreateErr as { code?: string })?.code ?? ''),
-                message:
-                  parentCreateErr instanceof Error
-                    ? parentCreateErr.message
-                    : String(parentCreateErr),
-                path: `chats/${resolvedChatId}`,
-                chatId: resolvedChatId,
-                myUid,
-                peerUid,
-              });
-              try {
-                await setDoc(chatRef, fullParentPayload, { merge: true });
-              } catch {
-                await setDoc(chatRef, minimalParentPayload, { merge: true });
-              }
-            }
+          if (!auth.currentUser?.uid || !peerUid || auth.currentUser.uid === peerUid) {
+            throw Object.assign(new Error('Invalid sender or recipient UID'), { code: 'invalid-uids' });
           }
-        } else {
-          try {
-            await setDoc(chatRef, minimalParentPayload, { merge: true });
-          } catch (parentMergeErr) {
-            console.warn('[NR CHATS] Parent chat merge with participants skipped, falling back:', {
-              code: String((parentMergeErr as { code?: string })?.code ?? ''),
-              message:
-                parentMergeErr instanceof Error
-                  ? parentMergeErr.message
-                  : String(parentMergeErr),
-              path: `chats/${resolvedChatId}`,
-              chatId: resolvedChatId,
-              myUid,
-              peerUid,
-            });
-            try {
-              await setDoc(
-                chatRef,
-                {
-                  participantIds: sortedIds,
-                  updatedAt: serverTimestamp(),
-                },
-                { merge: true }
-              );
-            } catch (fallbackErr) {
-              console.warn('[NR CHATS] Parent chat merge fallback warning:', {
-                code: String((fallbackErr as { code?: string })?.code ?? ''),
-                message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-                path: `chats/${resolvedChatId}`,
-                chatId: resolvedChatId,
-                myUid,
-                peerUid,
-              });
-            }
-          }
-        }
 
-        // Step 2: Encrypt message & preview using the single canonical chatId & sorted UIDs
-        const hasCustomPassphrase = Boolean(getSavedChatPassphrase(resolvedChatId));
-        const encrypted = await encryptMessageText(text, resolvedChatId, sortedIds);
-        const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
-        const encryptedPreview = await encryptMessageText(
-          previewSnippet,
-          resolvedChatId,
-          sortedIds
-        );
+          stepName = 'Step B: compute-chatId';
+          const resolvedChatId = [myUid, peerUid].sort().join('_');
+          const chatRef = doc(db, 'chats', resolvedChatId);
 
-        const baseMessagePayload = {
-          id: messageRef.id,
-          chatId: resolvedChatId,
-          senderId: myUid,
-          ciphertext: encrypted.ciphertext,
-          iv: encrypted.iv,
-          status: 'sent' as const,
-          createdAt: serverTimestamp(),
-        };
+          // Step C: Ensure parent chat doc exists BEFORE calling addDoc
+          stepName = 'Step C: setDoc-parent-chat';
+          await setDoc(
+            chatRef,
+            {
+              participantIds: sortedIds,
+              participants: sortedIds,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
 
-        // Step 3: Write message doc FIRST (so a preview/notification can never fire without the message doc)
-        const writeMessageWithMode = async (mode: 'both' | 'recipientOnly' | 'receiverOnly') => {
-          if (mode === 'both') {
-            await setDoc(messageRef, {
-              ...baseMessagePayload,
-              recipientId: peerUid,
+          // Step D: Write message document directly with addDoc
+          stepName = 'Step D: addDoc-message';
+          const createdRef = await addDoc(
+            collection(db, 'chats', resolvedChatId, 'messages'),
+            {
+              senderId: myUid,
               receiverId: peerUid,
-            });
-          } else if (mode === 'recipientOnly') {
-            await setDoc(messageRef, {
-              ...baseMessagePayload,
-              recipientId: peerUid,
-            });
-          } else {
-            await setDoc(messageRef, {
-              ...baseMessagePayload,
-              receiverId: peerUid,
-            });
-          }
-        };
-
-        const initialMode = messageSchemaModeRef.current;
-        try {
-          await writeMessageWithMode(initialMode);
-        } catch (firstErr) {
-          const code = String((firstErr as { code?: string })?.code ?? '');
-          if (code === 'permission-denied') {
-            if (initialMode === 'both') {
-              console.warn('[NR CHATS] Retrying message write with recipientId only:', {
-                code,
-                message: firstErr instanceof Error ? firstErr.message : String(firstErr),
-                path: `chats/${resolvedChatId}/messages/${messageRef.id}`,
-                chatId: resolvedChatId,
-                myUid,
-                peerUid,
-              });
-              try {
-                await writeMessageWithMode('recipientOnly');
-                messageSchemaModeRef.current = 'recipientOnly';
-              } catch (secondErr) {
-                const secondCode = String((secondErr as { code?: string })?.code ?? '');
-                if (secondCode === 'permission-denied') {
-                  try {
-                    await writeMessageWithMode('receiverOnly');
-                    messageSchemaModeRef.current = 'receiverOnly';
-                  } catch (thirdErr) {
-                    const thirdCode = String((thirdErr as { code?: string })?.code ?? '');
-                    if (thirdCode === 'permission-denied' && !hasCustomPassphrase) {
-                      console.warn('[NR CHATS] Retrying message write using simplified text schema via addDoc:', {
-                        code: thirdCode,
-                        message: thirdErr instanceof Error ? thirdErr.message : String(thirdErr),
-                        path: `chats/${resolvedChatId}/messages`,
-                        chatId: resolvedChatId,
-                        myUid,
-                        peerUid,
-                      });
-                      const createdRef = await addDoc(
-                        collection(db, 'chats', resolvedChatId, 'messages'),
-                        {
-                          senderId: myUid,
-                          receiverId: peerUid,
-                          text,
-                          status: 'sent',
-                          createdAt: serverTimestamp(),
-                        }
-                      );
-                      // Swap optimistic entry ID to the created doc ID so onSnapshot deduplicates cleanly
-                      const oldPending = pendingMessagesRef.current.get(messageRef.id);
-                      if (oldPending) {
-                        pendingMessagesRef.current.delete(messageRef.id);
-                        const swapped: DecryptedMessageView = { ...oldPending.view, id: createdRef.id };
-                        pendingMessagesRef.current.set(createdRef.id, { ...oldPending, view: swapped });
-                        setMessages((prev) =>
-                          prev.map((m) => (m.id === messageRef.id ? swapped : m))
-                        );
-                      }
-                    } else {
-                      throw thirdErr;
-                    }
-                  }
-                } else {
-                  throw secondErr;
-                }
-              }
-            } else if (!hasCustomPassphrase) {
-              const createdRef = await addDoc(
-                collection(db, 'chats', resolvedChatId, 'messages'),
-                {
-                  senderId: myUid,
-                  receiverId: peerUid,
-                  text,
-                  status: 'sent',
-                  createdAt: serverTimestamp(),
-                }
-              );
-              const oldPending = pendingMessagesRef.current.get(messageRef.id);
-              if (oldPending) {
-                pendingMessagesRef.current.delete(messageRef.id);
-                const swapped: DecryptedMessageView = { ...oldPending.view, id: createdRef.id };
-                pendingMessagesRef.current.set(createdRef.id, { ...oldPending, view: swapped });
-                setMessages((prev) =>
-                  prev.map((m) => (m.id === messageRef.id ? swapped : m))
-                );
-              }
-            } else {
-              throw firstErr;
+              text,
+              status: 'sent',
+              createdAt: serverTimestamp(),
             }
-          } else {
-            throw firstErr;
-          }
-        }
+          );
 
-        // Step 4: Secondary metadata/preview & unhide update — isolated try/catch so it can NEVER break message sending
-        const currentPeerUnread = Number(targetThread.unreadCounts?.[peerUid] ?? 0);
-        const basePreviewUpdate = {
-          participantNames: {
-            ...targetThread.participantNames,
-            [myUid]: profile.displayName,
-          },
-          participantNumbers: {
-            ...targetThread.participantNumbers,
-            [myUid]: profile.nrNumber,
-          },
-          lastMessageCiphertext: encryptedPreview.ciphertext,
-          lastMessageIv: encryptedPreview.iv,
-          lastMessageSenderId: myUid,
-          lastMessageAt: serverTimestamp(),
-          unreadCounts: {
-            [myUid]: 0,
-            [peerUid]: currentPeerUnread + 1,
-          },
-          updatedAt: serverTimestamp(),
-        };
-        try {
-          await updateDoc(chatRef, {
-            ...basePreviewUpdate,
-            hiddenFor: arrayRemove(myUid, peerUid),
-          });
-        } catch {
+          // Reconcile optimistic ID with Firestore's generated doc ID
+          const oldPending = pendingMessagesRef.current.get(tempId);
+          if (oldPending) {
+            pendingMessagesRef.current.delete(tempId);
+            const swapped: DecryptedMessageView = { ...oldPending.view, id: createdRef.id };
+            pendingMessagesRef.current.set(createdRef.id, { ...oldPending, view: swapped });
+            setMessages((prev) =>
+              prev.map((m) => (m.id === tempId ? swapped : m))
+            );
+          }
+
+          // Secondary metadata/preview/unhide update — isolated so failures NEVER fail Step D
+          const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
           try {
-            await updateDoc(chatRef, basePreviewUpdate);
-          } catch (previewErr) {
-            try {
-              await setDoc(
-                chatRef,
-                {
-                  participantIds: sortedIds,
-                  lastMessage: previewSnippet,
-                  lastMessageSenderId: myUid,
-                  lastMessageAt: serverTimestamp(),
-                  hiddenFor: arrayRemove(myUid, peerUid),
-                  updatedAt: serverTimestamp(),
-                },
-                { merge: true }
-              );
-            } catch {
-              console.warn('[NR CHATS] Message saved, but secondary preview update was skipped:', {
-                code: String((previewErr as { code?: string })?.code ?? ''),
-                message: previewErr instanceof Error ? previewErr.message : String(previewErr),
-                path: `chats/${resolvedChatId}`,
-                chatId: resolvedChatId,
-                myUid,
-                peerUid,
-              });
-            }
+            await setDoc(
+              chatRef,
+              {
+                participantIds: sortedIds,
+                participants: sortedIds,
+                lastMessage: previewSnippet,
+                lastMessageSenderId: myUid,
+                lastMessageAt: serverTimestamp(),
+                hiddenFor: arrayRemove(myUid, peerUid),
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          } catch {
+            // Ignore secondary preview/unhide failures so Step D stays succeeded
           }
-        }
-      })
-      .catch((err) => {
-        const errCode = String((err as { code?: string })?.code ?? '');
-        const errMessage = err instanceof Error ? err.message : String(err);
-        console.error('[NR CHATS] Message send failed:', {
-          code: errCode,
-          message: errMessage,
-          path: `chats/${resolvedChatId}/messages/${messageRef.id}`,
-          chatId: resolvedChatId,
-          myUid,
-          peerUid,
-          signedIn: Boolean(auth.currentUser),
-        });
-        pendingMessagesRef.current.delete(messageRef.id);
-        setMessages((prev) => prev.filter((m) => m.id !== messageRef.id));
-        // Restore unsent text if the user has not started typing a replacement message
-        setDraftText((curr) => (curr ? curr : text));
-
-        if (!auth.currentUser || errCode === 'unauthenticated') {
-          setSendError('Sign-in required. Please sign in again to send messages.');
-        } else if (
-          profile.isBlocked === true ||
-          profile.status === 'banned' ||
-          profile.status === 'deleted' ||
-          profile.isDeleted === true
-        ) {
-          setSendError(
-            'Your account has been banned or deleted by the administrator. You cannot send messages.'
-          );
-        } else if (errCode === 'permission-denied') {
-          setSendError(
-            `Could not send message (permission-denied): ${errMessage || 'Missing chat document or Firestore rule mismatch.'}`
-          );
-        } else {
-          setSendError(
-            getFriendlyFirestoreError(err, 'Could not deliver message. Please try again.')
-          );
+        } catch (err) {
+          const code = (err as { code?: string })?.code || 'no-code';
+          const debugLine = `${stepName} | ${code} | chatId=${chatId} | myUid=${myUid} | peerUid=${peerUid}`;
+          console.error('[NR CHATS SEND DEBUG]', debugLine, err);
+          pendingMessagesRef.current.delete(tempId);
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          setDraftText((curr) => (curr ? curr : text));
+          setSendError(debugLine);
         }
       })
       .finally(() => {
@@ -2523,9 +2224,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <div ref={endRef} className="h-1 scroll-mb-2" />
               </div>
 
-              {/* Error Bar */}
+              {/* Error / 1-line Debug Banner */}
               {sendError && (
-                <div className="shrink-0 px-4 py-2 bg-rose-50 dark:bg-rose-950/60 border-t border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+                <div
+                  role="alert"
+                  className="shrink-0 px-3 py-2 bg-rose-50 dark:bg-rose-950/60 border-t border-rose-200 dark:border-rose-900 font-mono text-[11px] leading-snug text-rose-700 dark:text-rose-300 break-all select-all"
+                >
                   {sendError}
                 </div>
               )}
