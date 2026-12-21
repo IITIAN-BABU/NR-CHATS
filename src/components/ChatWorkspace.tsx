@@ -7,7 +7,6 @@ import {
   deleteField,
   doc,
   getDoc,
-  limit,
   onSnapshot,
   orderBy,
   query,
@@ -59,9 +58,13 @@ import {
 import {
   BASE_DOCUMENT_TITLE,
   getNotificationPermission,
+  isNotificationSoundEnabled,
+  playIncomingMessageSound,
   readLocalMutedChats,
   readLocalNotificationEnabled,
   requestBrowserNotificationPermission,
+  setNotificationSoundEnabled,
+  unlockAudioContext,
   writeLocalMutedChats,
   writeLocalNotificationEnabled,
 } from '../lib/notifications';
@@ -161,7 +164,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 }) => {
   const [threads, setThreads] = useState<DecryptedChatThread[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(true);
-  const [threadsPermissionDenied, setThreadsPermissionDenied] = useState(false);
+  const [threadsError, setThreadsError] = useState<{ code: string; message: string } | null>(null);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [pendingThread, setPendingThread] = useState<DecryptedChatThread | null>(null);
   const [messages, setMessages] = useState<DecryptedMessageView[]>([]);
@@ -249,6 +252,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     () => getNotificationPermission()
   );
   const [notifPromptDismissed, setNotifPromptDismissed] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isNotificationSoundEnabled());
   const [mutedChats, setMutedChats] = useState<Record<string, boolean>>(() => {
     const local = readLocalMutedChats(profile.uid);
     return profile.mutedChats ? { ...local, ...profile.mutedChats } : local;
@@ -382,7 +386,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     return () => document.removeEventListener('click', onDocClick);
   }, []);
 
-  // Real-time chat list listener scoped strictly to participantIds containing current UID
+  // Real-time chat list listeners: query BOTH participantIds AND participants in parallel,
+  // merge & deduplicate by chatId, and sort client-side with zero composite index required.
   useEffect(() => {
     const uid = auth.currentUser?.uid || profile.uid;
     if (!uid || !auth.currentUser?.uid) {
@@ -391,12 +396,41 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
 
     let cancelled = false;
-    let activeUnsub: (() => void) | null = null;
+    let emitSeq = 0;
+
+    type ChatField = 'participantIds' | 'participants';
+    const docsByQuery: Record<ChatField, Map<string, Partial<ChatThread>>> = {
+      participantIds: new Map(),
+      participants: new Map(),
+    };
+    const querySettled: Record<ChatField, boolean> = {
+      participantIds: false,
+      participants: false,
+    };
+    const queryErrors: Record<ChatField, { code: string; message: string } | null> = {
+      participantIds: null,
+      participants: null,
+    };
+    const refreshedToken: Record<ChatField, boolean> = {
+      participantIds: false,
+      participants: false,
+    };
+    const unsubs: Record<ChatField, (() => void) | null> = {
+      participantIds: null,
+      participants: null,
+    };
+    const decryptedPreviewCache = new Map<string, { text: string; ok: boolean; cipher: string }>();
 
     const getMillisSafe = (ts?: { toMillis?: () => number } | null): number =>
       typeof ts?.toMillis === 'function' ? ts.toMillis() : 0;
 
     const PEER_CACHE_TTL_MS = 60_000;
+
+    const getFallbackName = (fallbackName: string, cleanNr: string): string =>
+      (
+        fallbackName ||
+        (isValidTenDigitNumber(cleanNr) ? formatNrNumber(cleanNr) : 'NR User')
+      ).trim();
 
     const resolveLivePeerProfile = async (
       peerUid: string,
@@ -423,13 +457,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               name?: string;
               nrNumber?: string;
             };
+            const resolvedNr = normalizeNrNumber(userData.nrNumber || cleanFallbackNr);
             const resolvedName = (
               userData.displayName ||
               userData.name ||
-              fallbackName ||
-              (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User')
+              getFallbackName(fallbackName, resolvedNr)
             ).trim();
-            const resolvedNr = normalizeNrNumber(userData.nrNumber || cleanFallbackNr);
             peerProfileCacheRef.current.set(peerUid, {
               displayName: resolvedName,
               nrNumber: resolvedNr,
@@ -439,9 +472,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
           // Briefly missing during sync delay: keep row visible using fallback NR ID / name
           return {
-            displayName:
-              fallbackName ||
-              (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User'),
+            displayName: getFallbackName(fallbackName, cleanFallbackNr),
             nrNumber: cleanFallbackNr,
           };
         } catch (err) {
@@ -450,9 +481,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             usersReadDeniedRef.current = true;
           } else {
             return {
-              displayName:
-                fallbackName ||
-                (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User'),
+              displayName: getFallbackName(fallbackName, cleanFallbackNr),
               nrNumber: cleanFallbackNr,
             };
           }
@@ -485,223 +514,375 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }
 
       return {
-        displayName:
-          fallbackName ||
-          (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User'),
+        displayName: getFallbackName(fallbackName, cleanFallbackNr),
         nrNumber: cleanFallbackNr,
       };
     };
 
-    const handleChatsSnapshot = async (snapshot: {
-      docs: Array<{ id: string; data: () => unknown }>;
-    }) => {
-        if (cancelled) return;
-        const mappedList = (
-          await Promise.all(
-            snapshot.docs.map(async (docSnap) => {
-              try {
-                const thread = docSnap.data() as ChatThread;
-                const rawPeerUid = Array.isArray(thread.participantIds)
-                  ? thread.participantIds.find((id) => id !== uid)
-                  : undefined;
-                const peerUid =
-                  (rawPeerUid && isValidAuthUid(rawPeerUid) ? rawPeerUid : null) ||
-                  resolvePeerUid(uid, thread, docSnap.id);
-                if (!peerUid) {
-                  console.warn(
-                    '[NR CHATS] Skipping thread without a valid peer Auth UID:',
-                    docSnap.id,
-                    thread
-                  );
-                  return null;
-                }
-                const sortedIds = [uid, peerUid].sort();
-                const resolvedChatId = getChatId(uid, peerUid);
-
-                // Never hide chats by default based on hiddenFor or missing/delayed profile lookups.
-                // Rows are removed only when Admin permanently deletes the chats/{chatId} document.
-                const fallbackName = thread.participantNames?.[peerUid] || '';
-                const fallbackNumber = thread.participantNumbers?.[peerUid] || '';
-                const livePeer = await resolveLivePeerProfile(
-                  peerUid,
-                  fallbackName,
-                  fallbackNumber
-                );
-
-                const peerNumber = livePeer.nrNumber || fallbackNumber;
-                const cleanPeerNr = normalizeNrNumber(peerNumber);
-                const peerName =
-                  livePeer.displayName ||
-                  fallbackName ||
-                  (isValidTenDigitNumber(cleanPeerNr) ? formatNrNumber(cleanPeerNr) : 'NR User');
-                const isLocked = Boolean(lockedChatsMap[resolvedChatId]);
-                const blockedBy = thread.blockedBy ?? [];
-                const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
-                const blockedByPeer = blockedBy.includes(peerUid);
-
-                const previewResult = isLocked
-                  ? { text: 'Locked chat', ok: true }
-                  : thread.lastMessage
-                  ? { text: thread.lastMessage, ok: true }
-                  : thread.lastMessageCiphertext
-                  ? await decryptMessageText(
-                      thread.lastMessageCiphertext,
-                      thread.lastMessageIv,
-                      resolvedChatId,
-                      sortedIds
-                    )
-                  : { text: 'No messages yet', ok: true };
-
-                const clearedMs = getMillisSafe(thread.clearedAt?.[uid]);
-                if (clearedMs > 0) {
-                  clearedAtByChatRef.current.set(resolvedChatId, clearedMs);
-                } else {
-                  clearedAtByChatRef.current.delete(resolvedChatId);
-                }
-
-                return {
-                  isCanonicalDoc: docSnap.id === resolvedChatId,
-                  thread: {
-                    ...thread,
-                    chatId: resolvedChatId,
-                    participantIds: sortedIds,
-                    peerUid,
-                    peerName,
-                    peerNumber,
-                    lastMessageSenderId: thread.lastSenderId || thread.lastMessageSenderId || '',
-                    lastMessagePreview: previewResult.text,
-                    lastMessageOk: previewResult.ok,
-                    unreadCount: Number(thread.unreadCounts?.[uid] ?? 0),
-                    blockedByMe,
-                    blockedByPeer,
-                    isLocked,
-                  } satisfies DecryptedChatThread,
-                };
-              } catch (rowErr) {
-                console.warn('[NR CHATS] Fallback render for chat row:', docSnap.id, rowErr);
-                const raw = (docSnap.data() ?? {}) as Partial<ChatThread>;
-                const rawPeerUid = Array.isArray(raw.participantIds)
-                  ? raw.participantIds.find((id) => id !== uid)
-                  : undefined;
-                const peerUid =
-                  (rawPeerUid && isValidAuthUid(rawPeerUid) ? rawPeerUid : null) ||
-                  resolvePeerUid(uid, raw as ChatThread, docSnap.id);
-                if (!peerUid) return null;
-                const resolvedChatId = getChatId(uid, peerUid);
-                const fallbackNumber = raw.participantNumbers?.[peerUid] || '';
-                const cleanPeerNr = normalizeNrNumber(fallbackNumber);
-                return {
-                  isCanonicalDoc: docSnap.id === resolvedChatId,
-                  thread: {
-                    ...(raw as ChatThread),
-                    chatId: resolvedChatId,
-                    participantIds: [uid, peerUid].sort(),
-                    peerUid,
-                    peerName:
-                      raw.participantNames?.[peerUid] ||
-                      (isValidTenDigitNumber(cleanPeerNr) ? formatNrNumber(cleanPeerNr) : 'NR User'),
-                    peerNumber: fallbackNumber,
-                    lastMessageSenderId: raw.lastSenderId || raw.lastMessageSenderId || '',
-                    lastMessagePreview: raw.lastMessage || 'No messages yet',
-                    lastMessageOk: true,
-                    unreadCount: Number(raw.unreadCounts?.[uid] ?? 0),
-                    blockedByMe: false,
-                    blockedByPeer: false,
-                    isLocked: Boolean(lockedChatsMap[resolvedChatId]),
-                  } satisfies DecryptedChatThread,
-                };
-              }
-            })
-          )
-        ).filter(
-          (item): item is { isCanonicalDoc: boolean; thread: DecryptedChatThread } => item !== null
-        );
-
-        // Deduplicate by resolvedChatId, preferring the canonical docId or newer updatedAt/lastMessageAt
-        const dedupedMap = new Map<string, { isCanonicalDoc: boolean; thread: DecryptedChatThread }>();
-        for (const entry of mappedList) {
-          const existing = dedupedMap.get(entry.thread.chatId);
-          if (!existing) {
-            dedupedMap.set(entry.thread.chatId, entry);
-            continue;
-          }
-          const existingTime =
-            getMillisSafe(existing.thread.updatedAt) || getMillisSafe(existing.thread.lastMessageAt);
-          const nextTime =
-            getMillisSafe(entry.thread.updatedAt) || getMillisSafe(entry.thread.lastMessageAt);
-          if (
-            (entry.isCanonicalDoc && !existing.isCanonicalDoc) ||
-            (entry.isCanonicalDoc === existing.isCanonicalDoc && nextTime > existingTime)
-          ) {
-            dedupedMap.set(entry.thread.chatId, entry);
-          }
-        }
-
-        // Sort client-side by updatedAt descending (safely handling pending/null timestamps)
-        const decryptedList = Array.from(dedupedMap.values()).map((e) => e.thread);
-        decryptedList.sort((a, b) => {
-          const timeA = getMillisSafe(a.updatedAt) || getMillisSafe(a.lastMessageAt);
-          const timeB = getMillisSafe(b.updatedAt) || getMillisSafe(b.lastMessageAt);
-          return timeB - timeA;
-        });
-        setThreads(decryptedList);
-        setThreadsLoading(false);
-        setThreadsPermissionDenied(false);
+    const computeNextError = (mergedCount: number): { code: string; message: string } | null => {
+      if (queryErrors.participantIds && queryErrors.participants) {
+        return queryErrors.participantIds;
+      }
+      if (mergedCount === 0 && querySettled.participantIds && querySettled.participants) {
+        return queryErrors.participantIds || queryErrors.participants || null;
+      }
+      if (queryErrors.participantIds) {
+        return queryErrors.participantIds;
+      }
+      if (
+        queryErrors.participants &&
+        !queryErrors.participants.code.toLowerCase().includes('permission-denied')
+      ) {
+        return queryErrors.participants;
+      }
+      return null;
     };
 
-    let refreshedTokenOnce = false;
+    const buildMergedThreads = (): {
+      list: DecryptedChatThread[];
+      rawByChatId: Map<string, Partial<ChatThread>>;
+    } => {
+      // Step 1: Merge raw docs from both queries by Firestore document ID
+      const combinedDocs = new Map<string, Partial<ChatThread>>();
+      for (const [docId, data] of docsByQuery.participants.entries()) {
+        combinedDocs.set(docId, data);
+      }
+      for (const [docId, data] of docsByQuery.participantIds.entries()) {
+        const existing = combinedDocs.get(docId);
+        if (!existing) {
+          combinedDocs.set(docId, data);
+        } else {
+          const existingTime =
+            getMillisSafe(existing.updatedAt) || getMillisSafe(existing.lastMessageAt);
+          const nextTime =
+            getMillisSafe(data.updatedAt) || getMillisSafe(data.lastMessageAt);
+          combinedDocs.set(
+            docId,
+            nextTime >= existingTime ? { ...existing, ...data } : { ...data, ...existing }
+          );
+        }
+      }
 
-    const subscribeChats = (field: 'participantIds' | 'participants') => {
+      // Step 2: Map synchronously without blocking on profile lookups or hiding on hiddenFor/lastMessage
+      const dedupedMap = new Map<
+        string,
+        { isCanonicalDoc: boolean; thread: DecryptedChatThread; raw: Partial<ChatThread> }
+      >();
+
+      for (const [docId, raw] of combinedDocs.entries()) {
+        try {
+          const rawPeerUid = Array.isArray(raw.participantIds)
+            ? raw.participantIds.find((id) => id !== uid)
+            : Array.isArray((raw as { participants?: unknown }).participants)
+            ? ((raw as { participants: string[] }).participants).find((id) => id !== uid)
+            : undefined;
+          const peerUid =
+            (rawPeerUid && isValidAuthUid(rawPeerUid) ? rawPeerUid : null) ||
+            resolvePeerUid(uid, raw as ChatThread, docId);
+          if (!peerUid) {
+            console.warn('[NR CHATS] Skipping thread without a valid peer Auth UID:', docId, raw);
+            continue;
+          }
+
+          const sortedIds = [uid, peerUid].sort();
+          const resolvedChatId = getChatId(uid, peerUid);
+          const cachedPeer = peerProfileCacheRef.current.get(peerUid);
+          const fallbackName = raw.participantNames?.[peerUid] || '';
+          const fallbackNumber = raw.participantNumbers?.[peerUid] || '';
+          const peerNumber = cachedPeer?.nrNumber || fallbackNumber;
+          const cleanPeerNr = normalizeNrNumber(peerNumber);
+          const peerName =
+            cachedPeer?.displayName || getFallbackName(fallbackName, cleanPeerNr);
+          const isLocked = Boolean(lockedChatsMap[resolvedChatId]);
+          const blockedBy = Array.isArray(raw.blockedBy) ? raw.blockedBy : [];
+          const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
+          const blockedByPeer = blockedBy.includes(peerUid);
+
+          const cachedDecrypt = raw.lastMessageCiphertext
+            ? decryptedPreviewCache.get(resolvedChatId)
+            : undefined;
+          const previewText = isLocked
+            ? 'Locked chat'
+            : raw.lastMessage
+            ? raw.lastMessage
+            : cachedDecrypt && cachedDecrypt.cipher === raw.lastMessageCiphertext
+            ? cachedDecrypt.text
+            : raw.lastMessageCiphertext
+            ? 'Encrypted message'
+            : 'Tap to view chat';
+          const previewOk = isLocked
+            ? true
+            : raw.lastMessage
+            ? true
+            : cachedDecrypt && cachedDecrypt.cipher === raw.lastMessageCiphertext
+            ? cachedDecrypt.ok
+            : true;
+
+          const clearedMs = getMillisSafe(raw.clearedAt?.[uid]);
+          if (clearedMs > 0) {
+            clearedAtByChatRef.current.set(resolvedChatId, clearedMs);
+          } else {
+            clearedAtByChatRef.current.delete(resolvedChatId);
+          }
+
+          const mappedThread: DecryptedChatThread = {
+            ...(raw as ChatThread),
+            chatId: resolvedChatId,
+            participantIds: sortedIds,
+            peerUid,
+            peerName,
+            peerNumber,
+            lastMessageSenderId: raw.lastSenderId || raw.lastMessageSenderId || '',
+            lastMessagePreview: previewText,
+            lastMessageOk: previewOk,
+            unreadCount: Number(raw.unreadCounts?.[uid] ?? 0),
+            blockedByMe,
+            blockedByPeer,
+            isLocked,
+          };
+
+          const isCanonicalDoc = docId === resolvedChatId;
+          const existing = dedupedMap.get(resolvedChatId);
+          if (!existing) {
+            dedupedMap.set(resolvedChatId, { isCanonicalDoc, thread: mappedThread, raw });
+          } else {
+            const existingTime =
+              getMillisSafe(existing.thread.updatedAt) ||
+              getMillisSafe(existing.thread.lastMessageAt);
+            const nextTime =
+              getMillisSafe(mappedThread.updatedAt) ||
+              getMillisSafe(mappedThread.lastMessageAt);
+            if (
+              (isCanonicalDoc && !existing.isCanonicalDoc) ||
+              (isCanonicalDoc === existing.isCanonicalDoc && nextTime > existingTime)
+            ) {
+              dedupedMap.set(resolvedChatId, {
+                isCanonicalDoc,
+                thread: {
+                  ...existing.thread,
+                  ...mappedThread,
+                  lastMessagePreview: raw.lastMessage
+                    ? mappedThread.lastMessagePreview
+                    : existing.thread.lastMessage
+                    ? existing.thread.lastMessagePreview
+                    : mappedThread.lastMessagePreview,
+                  peerName:
+                    mappedThread.peerName !== 'NR User'
+                      ? mappedThread.peerName
+                      : existing.thread.peerName,
+                  peerNumber: mappedThread.peerNumber || existing.thread.peerNumber,
+                },
+                raw: { ...existing.raw, ...raw },
+              });
+            }
+          }
+        } catch (rowErr) {
+          console.warn('[NR CHATS] Fallback render for chat row:', docId, rowErr);
+          const rawPeerUid = Array.isArray(raw.participantIds)
+            ? raw.participantIds.find((id) => id !== uid)
+            : Array.isArray((raw as { participants?: unknown }).participants)
+            ? ((raw as { participants: string[] }).participants).find((id) => id !== uid)
+            : undefined;
+          const peerUid =
+            (rawPeerUid && isValidAuthUid(rawPeerUid) ? rawPeerUid : null) ||
+            resolvePeerUid(uid, raw as ChatThread, docId);
+          if (!peerUid) continue;
+          const resolvedChatId = getChatId(uid, peerUid);
+          if (dedupedMap.has(resolvedChatId)) continue;
+          const fallbackNumber = raw.participantNumbers?.[peerUid] || '';
+          const cleanPeerNr = normalizeNrNumber(fallbackNumber);
+          dedupedMap.set(resolvedChatId, {
+            isCanonicalDoc: docId === resolvedChatId,
+            raw,
+            thread: {
+              ...(raw as ChatThread),
+              chatId: resolvedChatId,
+              participantIds: [uid, peerUid].sort(),
+              peerUid,
+              peerName: getFallbackName(raw.participantNames?.[peerUid] || '', cleanPeerNr),
+              peerNumber: fallbackNumber,
+              lastMessageSenderId: raw.lastSenderId || raw.lastMessageSenderId || '',
+              lastMessagePreview: raw.lastMessage || 'Tap to view chat',
+              lastMessageOk: true,
+              unreadCount: Number(raw.unreadCounts?.[uid] ?? 0),
+              blockedByMe: false,
+              blockedByPeer: false,
+              isLocked: Boolean(lockedChatsMap[resolvedChatId]),
+            } satisfies DecryptedChatThread,
+          });
+        }
+      }
+
+      // Step 3: Sort client-side by updatedAt descending (safely handling null/pending timestamps)
+      const entries = Array.from(dedupedMap.values());
+      entries.sort((a, b) => {
+        const timeA =
+          getMillisSafe(a.thread.updatedAt) || getMillisSafe(a.thread.lastMessageAt);
+        const timeB =
+          getMillisSafe(b.thread.updatedAt) || getMillisSafe(b.thread.lastMessageAt);
+        return timeB - timeA;
+      });
+
+      const rawByChatId = new Map<string, Partial<ChatThread>>();
+      for (const entry of entries) {
+        rawByChatId.set(entry.thread.chatId, entry.raw);
+      }
+      return {
+        list: entries.map((e) => e.thread),
+        rawByChatId,
+      };
+    };
+
+    const emitMergedThreads = (enrichAsync: boolean) => {
+      if (cancelled) return;
+      const currentSeq = ++emitSeq;
+      const { list, rawByChatId } = buildMergedThreads();
+      setThreads(list);
+      const bothSettled = querySettled.participantIds && querySettled.participants;
+      if (list.length > 0 || bothSettled) {
+        setThreadsLoading(false);
+      }
+      setThreadsError(computeNextError(list.length));
+
+      if (!enrichAsync || list.length === 0) return;
+
+      // Enrich peer profiles & encrypted last-message previews in the background
+      // so slow/missing users/{peerUid} reads NEVER delay or hide existing chats.
+      void (async () => {
+        const now = Date.now();
+        const updates = new Map<
+          string,
+          { peerName?: string; peerNumber?: string; lastMessagePreview?: string; lastMessageOk?: boolean }
+        >();
+
+        await Promise.all(
+          list.map(async (thread) => {
+            try {
+              const raw = rawByChatId.get(thread.chatId) ?? {};
+              const patch: {
+                peerName?: string;
+                peerNumber?: string;
+                lastMessagePreview?: string;
+                lastMessageOk?: boolean;
+              } = {};
+
+              const cached = peerProfileCacheRef.current.get(thread.peerUid);
+              if (!cached || now - cached.checkedAt >= PEER_CACHE_TTL_MS) {
+                const livePeer = await resolveLivePeerProfile(
+                  thread.peerUid,
+                  raw.participantNames?.[thread.peerUid] || '',
+                  raw.participantNumbers?.[thread.peerUid] || thread.peerNumber || ''
+                );
+                if (livePeer.displayName && livePeer.displayName !== thread.peerName) {
+                  patch.peerName = livePeer.displayName;
+                }
+                if (livePeer.nrNumber && livePeer.nrNumber !== thread.peerNumber) {
+                  patch.peerNumber = livePeer.nrNumber;
+                }
+              }
+
+              if (!thread.isLocked && !raw.lastMessage && raw.lastMessageCiphertext && raw.lastMessageIv) {
+                const cachedDec = decryptedPreviewCache.get(thread.chatId);
+                if (!cachedDec || cachedDec.cipher !== raw.lastMessageCiphertext) {
+                  const res = await decryptMessageText(
+                    raw.lastMessageCiphertext,
+                    raw.lastMessageIv,
+                    thread.chatId,
+                    thread.participantIds
+                  );
+                  decryptedPreviewCache.set(thread.chatId, {
+                    text: res.text,
+                    ok: res.ok,
+                    cipher: raw.lastMessageCiphertext,
+                  });
+                  patch.lastMessagePreview = res.text;
+                  patch.lastMessageOk = res.ok;
+                }
+              }
+
+              if (Object.keys(patch).length > 0) {
+                updates.set(thread.chatId, patch);
+              }
+            } catch {
+              // Never fail or remove chat rows on background enrichment errors
+            }
+          })
+        );
+
+        if (cancelled || currentSeq !== emitSeq || updates.size === 0) return;
+        setThreads((prev) =>
+          prev.map((row) => {
+            const patch = updates.get(row.chatId);
+            return patch ? { ...row, ...patch } : row;
+          })
+        );
+      })();
+    };
+
+    const subscribeField = (field: ChatField) => {
       if (cancelled) return;
       const chatsQuery = query(
         collection(db, 'chats'),
-        where(field, 'array-contains', uid),
-        limit(50)
+        where(field, 'array-contains', uid)
       );
-      activeUnsub = onSnapshot(
+      unsubs[field] = onSnapshot(
         chatsQuery,
         (snapshot) => {
-          void handleChatsSnapshot(snapshot);
+          if (cancelled) return;
+          const nextMap = new Map<string, Partial<ChatThread>>();
+          snapshot.docs.forEach((docSnap) => {
+            nextMap.set(docSnap.id, docSnap.data() as Partial<ChatThread>);
+          });
+          docsByQuery[field] = nextMap;
+          querySettled[field] = true;
+          queryErrors[field] = null;
+          emitMergedThreads(true);
         },
         async (error) => {
           if (cancelled) return;
-          const code = String((error as { code?: string })?.code ?? '').toLowerCase();
-          if (code.includes('permission-denied')) {
-            if (!refreshedTokenOnce && auth.currentUser) {
-              refreshedTokenOnce = true;
-              try {
-                await auth.currentUser.getIdToken(true);
-                if (!cancelled) {
-                  activeUnsub?.();
-                  subscribeChats(field);
-                  return;
-                }
-              } catch {
-                // Fall through to participants fallback / error reporting
+          const rawCode = String((error as { code?: string })?.code || 'unknown');
+          const rawMessage = String(
+            (error as { message?: string })?.message || 'Unable to load chat list.'
+          );
+          if (rawCode.toLowerCase().includes('permission-denied') && !refreshedToken[field] && auth.currentUser) {
+            refreshedToken[field] = true;
+            try {
+              await auth.currentUser.getIdToken(true);
+              if (!cancelled) {
+                unsubs[field]?.();
+                subscribeField(field);
+                return;
               }
+            } catch {
+              // Fall through to recording real error code
             }
-            if (field === 'participantIds') {
-              activeUnsub?.();
-              subscribeChats('participants');
-              return;
-            }
-            setThreadsPermissionDenied(true);
           }
-          setThreadsLoading(false);
-          handleFirestoreError(error, OperationType.LIST, 'chats', {
-            chatId: null,
-            myUid: uid,
-            peerUid: null,
-          });
+          querySettled[field] = true;
+          queryErrors[field] = { code: rawCode, message: rawMessage };
+          emitMergedThreads(false);
+          if (field === 'participantIds') {
+            handleFirestoreError(error, OperationType.LIST, 'chats', {
+              chatId: null,
+              myUid: uid,
+              peerUid: null,
+            });
+          } else {
+            console.warn(
+              `[NR CHATS] Fallback participants query returned ${rawCode}:`,
+              rawMessage
+            );
+          }
         }
       );
     };
 
-    subscribeChats('participantIds');
+    subscribeField('participantIds');
+    subscribeField('participants');
 
     return () => {
       cancelled = true;
-      activeUnsub?.();
+      unsubs.participantIds?.();
+      unsubs.participants?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile.uid, cryptoRevision, JSON.stringify(Object.keys(lockedChatsMap)), JSON.stringify(blockedUsersList)]);
@@ -1272,19 +1453,48 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const handleAllowNotificationsClick = useCallback(async () => {
     try {
-      const result = await requestBrowserNotificationPermission();
+      let result: NotificationPermission | 'unsupported' = 'unsupported';
+      if (typeof window !== 'undefined' && 'Notification' in window) {
+        result = await Notification.requestPermission();
+      } else {
+        result = await requestBrowserNotificationPermission();
+      }
       setNotifPermission(result);
       if (result === 'granted') {
         setNotificationEnabled(true);
         writeLocalNotificationEnabled(profile.uid, true);
-        showToast('Notifications enabled.');
+        showToast('Notifications ON');
       } else if (result === 'denied') {
-        setNotifPromptDismissed(true);
+        setNotifPromptDismissed(false);
+        showToast('Notifications blocked in browser/phone settings');
+      } else if (result === 'unsupported') {
+        showToast('Notifications unsupported on this browser');
       }
     } catch {
-      // Safe no-op if unsupported/blocked
+      const current = getNotificationPermission();
+      setNotifPermission(current);
+      if (current === 'granted') {
+        showToast('Notifications ON');
+      } else if (current === 'denied') {
+        showToast('Notifications blocked in browser/phone settings');
+      }
     }
   }, [profile.uid, showToast]);
+
+  const handleToggleSound = useCallback(() => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      setNotificationSoundEnabled(next);
+      if (next) {
+        unlockAudioContext();
+        playIncomingMessageSound();
+        showToast('Sound ON');
+      } else {
+        showToast('Sound OFF');
+      }
+      return next;
+    });
+  }, [showToast]);
 
   const handleCopyOwnNumber = async () => {
     if (!profile.nrNumber) return;
@@ -1900,6 +2110,24 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </button>
               )}
               <PWAInstallButton compact onToast={showToast} />
+              <button
+                type="button"
+                onClick={handleToggleSound}
+                title={soundEnabled ? 'Sound ON' : 'Sound OFF'}
+                aria-label={soundEnabled ? 'Sound ON — tap to mute notification chime' : 'Sound OFF — tap to enable notification chime'}
+                aria-pressed={soundEnabled}
+                className={`relative inline-flex h-9 w-9 items-center justify-center rounded-lg transition-colors shrink-0 ${
+                  soundEnabled
+                    ? 'text-emerald-700 bg-emerald-50/80 hover:bg-emerald-100 dark:text-emerald-400 dark:bg-emerald-950/50 dark:hover:bg-emerald-950'
+                    : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-500 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {soundEnabled ? (
+                  <Bell className="h-4 w-4" />
+                ) : (
+                  <BellOff className="h-4 w-4" />
+                )}
+              </button>
               <ThemeToggle theme={theme} onToggle={onToggleTheme} />
               <button
                 type="button"
@@ -1946,7 +2174,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </button>
           </div>
 
-          {/* Non-intrusive opt-in Allow Notifications prompt */}
+          {/* Non-intrusive opt-in Allow Notifications prompt / explicit 1-line status */}
           {notifPermission === 'default' && !notifPromptDismissed && (
             <div className="mx-3.5 mt-2.5 px-3 py-2 rounded-xl border border-emerald-200/80 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -1972,6 +2200,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   Not now
                 </button>
               </div>
+            </div>
+          )}
+          {notifPermission === 'denied' && !notifPromptDismissed && (
+            <div className="mx-3.5 mt-2.5 px-3 py-1.5 rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 shrink-0">
+              <span className="text-[11px] font-medium text-amber-900 dark:text-amber-200 truncate">
+                Notifications blocked in browser/phone settings
+              </span>
+              <button
+                type="button"
+                onClick={() => setNotifPromptDismissed(true)}
+                aria-label="Dismiss notification status"
+                className="text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:underline shrink-0"
+              >
+                Hide
+              </button>
             </div>
           )}
 
@@ -2038,6 +2281,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
           {/* Chat Thread List */}
           <div className="flex-1 overflow-y-auto nr-scroll divide-y divide-slate-100 dark:divide-slate-800/60">
+            {threadsError && filteredThreads.length > 0 && (
+              <div
+                role="alert"
+                className="mx-3.5 my-2 rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+              >
+                Some chats could not load (<span className="font-mono">{threadsError.code}</span>).
+              </div>
+            )}
             {threadsLoading ? (
               <div className="p-4 space-y-3">
                 {Array.from({ length: 5 }).map((_, i) => (
@@ -2050,18 +2301,24 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </div>
                 ))}
               </div>
-            ) : threadsPermissionDenied && filteredThreads.length === 0 && !searchTerm ? (
-              <div className="h-full flex flex-col items-center justify-center p-8 text-center">
+            ) : threadsError && filteredThreads.length === 0 && !searchTerm ? (
+              <div
+                role="alert"
+                className="h-full flex flex-col items-center justify-center p-8 text-center"
+              >
                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400">
                   <Shield className="h-5 w-5" />
                 </div>
                 <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-200">
-                  Chat list needs Firestore Rules update
+                  Could not load chat list
                 </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-[260px]">
-                  Firestore denied listing conversations for this account. Publish the updated
-                  <span className="font-mono text-[11px]"> firestore.rules </span>
-                  in Firebase Console (<span className="font-mono text-[11px]">nr-chats-a53ff</span>).
+                <p className="mt-1.5 inline-flex items-center rounded-md bg-amber-100/80 dark:bg-amber-950/70 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                  {threadsError.code}
+                </p>
+                <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 max-w-[260px]">
+                  {threadsError.code.toLowerCase().includes('permission-denied')
+                    ? 'Firestore rules blocked listing chats for this account. Update your published firestore.rules in Firebase Console (nr-chats-a53ff).'
+                    : threadsError.message}
                 </p>
                 <button
                   type="button"

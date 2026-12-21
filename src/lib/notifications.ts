@@ -8,8 +8,25 @@
 
 const NOTIF_ENABLED_PREFIX = 'nr_chats_notifications_enabled_';
 const MUTED_CHATS_PREFIX = 'nr_chats_muted_chats_';
+export const NOTIF_SOUND_KEY = 'nr_chats_notif_sound';
 
 export const BASE_DOCUMENT_TITLE = 'NR CHATS — Encrypted Virtual-Number Messaging';
+
+export function isNotificationSoundEnabled(): boolean {
+  try {
+    return localStorage.getItem(NOTIF_SOUND_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+export function setNotificationSoundEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(NOTIF_SOUND_KEY, enabled ? 'on' : 'off');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function readLocalNotificationEnabled(uid: string): boolean {
   try {
@@ -77,46 +94,79 @@ export async function requestBrowserNotificationPermission(): Promise<
 
 let sharedAudioCtx: AudioContext | null = null;
 
-/**
- * Plays a gentle, short two-note chime via the Web Audio API.
- * Safe no-op if audio autoplay is restricted or unsupported.
- */
-export function playNotificationSound(): void {
+function getOrCreateAudioContext(): AudioContext | null {
   try {
+    if (typeof window === 'undefined') return null;
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-
+    if (!AudioCtx) return null;
     if (!sharedAudioCtx) {
       sharedAudioCtx = new AudioCtx();
     }
-    if (sharedAudioCtx.state === 'suspended') {
-      sharedAudioCtx.resume().catch(() => {});
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely initializes and resumes the shared AudioContext on user gesture
+ * so mobile/desktop autoplay policies allow incoming message chimes.
+ */
+export function unlockAudioContext(): void {
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+  } catch {
+    // Audio silently ignored when blocked or unsupported
+  }
+}
+
+/**
+ * Plays a soft, pleasant WhatsApp-style two-note chime (~0.25s) using Web Audio API.
+ * No external MP3 files required. Fully wrapped in try/catch.
+ */
+export function playIncomingMessageSound(): void {
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
     }
 
-    const now = sharedAudioCtx.currentTime;
-    const playTone = (freq: number, startOffset: number, duration: number, peakGain: number) => {
-      if (!sharedAudioCtx) return;
-      const osc = sharedAudioCtx.createOscillator();
-      const gain = sharedAudioCtx.createGain();
+    const now = ctx.currentTime;
+    const playTone = (
+      freq: number,
+      startOffset: number,
+      duration: number,
+      peakGain: number
+    ) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, now + startOffset);
       gain.gain.setValueAtTime(0.0001, now + startOffset);
-      gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.015);
+      gain.gain.linearRampToValueAtTime(peakGain, now + startOffset + 0.012);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
       osc.connect(gain);
-      gain.connect(sharedAudioCtx.destination);
+      gain.connect(ctx.destination);
       osc.start(now + startOffset);
       osc.stop(now + startOffset + duration + 0.02);
     };
 
-    playTone(660, 0, 0.14, 0.08);
-    playTone(880, 0.1, 0.2, 0.06);
+    // Soft rising two-note pop chime (~0.25s total)
+    playTone(587.33, 0, 0.11, 0.11); // D5
+    playTone(880, 0.085, 0.16, 0.09); // A5
   } catch {
     // Audio playback silently ignored when blocked or unsupported
   }
 }
+
+export const playNotificationSound = playIncomingMessageSound;
 
 /**
  * Displays a native system/PWA notification via serviceWorkerRegistration.showNotification

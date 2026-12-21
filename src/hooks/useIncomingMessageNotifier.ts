@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getNotificationPermission,
-  playNotificationSound,
+  isNotificationSoundEnabled,
+  playIncomingMessageSound,
   showBrowserNotification,
+  unlockAudioContext,
 } from '../lib/notifications';
 import type { DecryptedChatThread } from '../types/chat';
 
@@ -94,6 +96,23 @@ export function useIncomingMessageNotifier({
     }
   }, [currentUid, dismissBanner]);
 
+  // Unlock Web Audio context safely on the user's first tap/click inside the app
+  useEffect(() => {
+    try {
+      const unlockOnce = () => {
+        unlockAudioContext();
+      };
+      window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
+      window.addEventListener('click', unlockOnce, { once: true, passive: true });
+      return () => {
+        window.removeEventListener('pointerdown', unlockOnce);
+        window.removeEventListener('click', unlockOnce);
+      };
+    } catch {
+      return undefined;
+    }
+  }, []);
+
   // Clear banner timer on unmount
   useEffect(() => {
     return () => {
@@ -179,8 +198,8 @@ export function useIncomingMessageNotifier({
             latestAlert = alert;
           }
 
-          // Native system / top-bar notification when app is backgrounded or hidden
-          if (isAppHidden && getNotificationPermission() === 'granted') {
+          // Native system / top-bar notification when permission is granted
+          if (getNotificationPermission() === 'granted') {
             try {
               showBrowserNotification(thread.peerName, preview, thread.chatId, () => {
                 onOpenChatRef.current(thread.chatId);
@@ -195,10 +214,17 @@ export function useIncomingMessageNotifier({
       lastSeenTsRef.current = nextSeen;
 
       if (latestAlert) {
-        try {
-          playNotificationSound();
-        } catch {
-          // Ignore sound playback errors
+        if (isNotificationSoundEnabled()) {
+          try {
+            playIncomingMessageSound();
+          } catch {
+            // Ignore sound playback errors
+          }
+          try {
+            navigator.vibrate?.(100);
+          } catch {
+            // Ignore vibration API errors
+          }
         }
         showBannerAlert(latestAlert);
       }

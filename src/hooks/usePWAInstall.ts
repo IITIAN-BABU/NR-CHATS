@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -6,6 +6,22 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export type InstallOutcome = 'accepted' | 'dismissed' | 'unavailable' | 'installed';
+
+// Module-level global capture so beforeinstallprompt is NEVER missed before React mounts
+let globalDeferredPrompt: BeforeInstallPromptEvent | null = null;
+let globalIsInstalled = false;
+let globalListenerAttached = false;
+const subscribers = new Set<() => void>();
+
+function notifySubscribers() {
+  subscribers.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
 
 function detectStandaloneMode(): boolean {
   if (typeof window === 'undefined') return false;
@@ -19,82 +35,105 @@ function detectStandaloneMode(): boolean {
   }
 }
 
+export function initGlobalPWAInstallCapture(): void {
+  if (typeof window === 'undefined' || globalListenerAttached) return;
+  globalListenerAttached = true;
+
+  try {
+    globalIsInstalled = detectStandaloneMode();
+  } catch {
+    globalIsInstalled = false;
+  }
+
+  try {
+    window.addEventListener('beforeinstallprompt', (e: Event) => {
+      try {
+        e.preventDefault();
+        globalDeferredPrompt = e as BeforeInstallPromptEvent;
+        notifySubscribers();
+      } catch {
+        // Ignore if browser disallows preventDefault
+      }
+    });
+
+    window.addEventListener('appinstalled', () => {
+      globalDeferredPrompt = null;
+      globalIsInstalled = true;
+      notifySubscribers();
+    });
+
+    const mql = window.matchMedia?.('(display-mode: standalone)');
+    if (mql && typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', (ev) => {
+        if (ev.matches) {
+          globalDeferredPrompt = null;
+          globalIsInstalled = true;
+          notifySubscribers();
+        }
+      });
+    }
+  } catch {
+    // Safe no-op in restricted webviews
+  }
+}
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const deferredPromptRef = useRef<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState<boolean>(() => detectStandaloneMode());
+  initGlobalPWAInstallCapture();
+
+  const [, setTick] = useState(0);
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
+    initGlobalPWAInstallCapture();
     try {
-      setIsInstalled(detectStandaloneMode());
       const userAgent = window.navigator.userAgent.toLowerCase();
       setIsIOS(/iphone|ipad|ipod/.test(userAgent));
     } catch {
-      // Safe no-op in restricted webviews
+      // Ignore
     }
 
-    const handleBeforeInstallPrompt = (e: Event) => {
-      try {
-        e.preventDefault();
-        const promptEvent = e as BeforeInstallPromptEvent;
-        deferredPromptRef.current = promptEvent;
-        setDeferredPrompt(promptEvent);
-      } catch {
-        // Ignore if browser rejects preventDefault
-      }
-    };
-
-    const handleAppInstalled = () => {
-      deferredPromptRef.current = null;
-      setDeferredPrompt(null);
-      setIsInstalled(true);
-    };
-
-    try {
-      window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.addEventListener('appinstalled', handleAppInstalled);
-    } catch {
-      // Ignore event binding errors
+    const onChange = () => setTick((t) => t + 1);
+    subscribers.add(onChange);
+    // Sync immediately in case standalone status changed
+    if (detectStandaloneMode() && !globalIsInstalled) {
+      globalIsInstalled = true;
+      notifySubscribers();
     }
-
     return () => {
-      try {
-        window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-        window.removeEventListener('appinstalled', handleAppInstalled);
-      } catch {
-        // Ignore cleanup errors
-      }
+      subscribers.delete(onChange);
     };
   }, []);
 
   const install = useCallback(async (): Promise<InstallOutcome> => {
-    if (isInstalled || detectStandaloneMode()) {
-      setIsInstalled(true);
+    if (globalIsInstalled || detectStandaloneMode()) {
+      globalIsInstalled = true;
+      globalDeferredPrompt = null;
+      notifySubscribers();
       return 'installed';
     }
-    const promptEvent = deferredPromptRef.current ?? deferredPrompt;
+    const promptEvent = globalDeferredPrompt;
     if (!promptEvent) {
       return 'unavailable';
     }
     try {
       await promptEvent.prompt();
       const { outcome } = await promptEvent.userChoice;
-      deferredPromptRef.current = null;
-      setDeferredPrompt(null);
+      globalDeferredPrompt = null;
       if (outcome === 'accepted') {
-        setIsInstalled(true);
+        globalIsInstalled = true;
+        notifySubscribers();
         return 'accepted';
       }
+      notifySubscribers();
       return 'dismissed';
     } catch {
       return 'unavailable';
     }
-  }, [deferredPrompt, isInstalled]);
+  }, []);
 
   return {
-    isInstallable: Boolean(deferredPrompt),
-    isInstalled,
+    isInstallable: Boolean(globalDeferredPrompt),
+    isInstalled: globalIsInstalled,
     isIOS,
     install,
   };
