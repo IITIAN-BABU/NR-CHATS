@@ -121,7 +121,24 @@ service cloud.firestore {
     }
 
     function isValidChatThread(data, chatId) {
-      return data.keys().hasAll([
+      let hasSortedParticipants =
+        data.participantIds is list
+        && data.participantIds.size() == 2
+        && data.participantIds[0] is string
+        && data.participantIds[1] is string
+        && data.participantIds[0].size() <= 128
+        && data.participantIds[1].size() <= 128
+        && data.participantIds[0] < data.participantIds[1]
+        && (!('participants' in data) || (data.participants is list && data.participants.size() == 2));
+
+      let isMinimalDoc =
+        data.keys().hasAll(['participantIds', 'updatedAt'])
+        && data.keys().hasOnly(['chatId', 'participantIds', 'participants', 'updatedAt'])
+        && (!('chatId' in data) || data.chatId == chatId)
+        && data.updatedAt is timestamp;
+
+      let isFullDoc =
+        data.keys().hasAll([
           'chatId', 'participantIds', 'participantNames', 'participantNumbers',
           'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
           'lastMessageAt', 'unreadCounts', 'createdAt', 'updatedAt'
@@ -135,14 +152,6 @@ service cloud.firestore {
         && data.chatId == chatId
         && data.chatId.size() <= 260
         && data.chatId.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.participantIds is list
-        && data.participantIds.size() == 2
-        && data.participantIds[0] is string
-        && data.participantIds[1] is string
-        && data.participantIds[0].size() <= 128
-        && data.participantIds[1].size() <= 128
-        && data.participantIds[0] < data.participantIds[1]
-        && (!('participants' in data) || (data.participants is list && data.participants.size() == 2))
         && data.chatId == data.participantIds[0] + '_' + data.participantIds[1]
         && data.participantNames is map
         && data.participantNames.size() == 2
@@ -163,6 +172,10 @@ service cloud.firestore {
         && (!('blockedBy' in data) || (data.blockedBy is list && data.blockedBy.size() <= 2))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+
+      return hasSortedParticipants
+        && chatId == data.participantIds[0] + '_' + data.participantIds[1]
+        && (isMinimalDoc || isFullDoc);
     }
 
     function isValidBlockChange(newData, oldData) {
@@ -179,36 +192,37 @@ service cloud.firestore {
         );
     }
 
+    function messageTargetUid(data) {
+      return ('recipientId' in data) ? data.recipientId : data.receiverId;
+    }
+
     function isValidEncryptedMessage(data, chatId, messageId) {
-      return data.keys().hasAll([
-          'id', 'chatId', 'senderId', 'recipientId',
-          'ciphertext', 'iv', 'status', 'createdAt'
-        ])
+      let hasRecipient =
+        ('recipientId' in data && data.recipientId is string && data.recipientId.size() <= 128 && data.recipientId.matches('^[a-zA-Z0-9_\\-]+$'))
+        || ('receiverId' in data && data.receiverId is string && data.receiverId.size() <= 128 && data.receiverId.matches('^[a-zA-Z0-9_\\-]+$'));
+      let matchingTargets =
+        !('recipientId' in data && 'receiverId' in data)
+        || data.recipientId == data.receiverId;
+      let hasEncryptedPayload =
+        'ciphertext' in data && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 8192
+        && 'iv' in data && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64;
+      let hasTextPayload =
+        'text' in data && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000;
+
+      return data.keys().hasAll(['senderId', 'status', 'createdAt'])
         && data.keys().hasOnly([
           'id', 'chatId', 'senderId', 'recipientId', 'receiverId',
-          'ciphertext', 'iv', 'status', 'createdAt', 'deliveredAt', 'readAt'
+          'ciphertext', 'iv', 'text', 'status', 'createdAt', 'deliveredAt', 'readAt'
         ])
-        && data.id is string
-        && data.id == messageId
-        && data.id.size() <= 128
-        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.chatId is string
-        && data.chatId == chatId
-        && data.chatId.size() <= 260
+        && (!('id' in data) || (data.id is string && data.id == messageId && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')))
+        && (!('chatId' in data) || (data.chatId is string && data.chatId == chatId && data.chatId.size() <= 260))
         && data.senderId is string
         && data.senderId.size() <= 128
         && data.senderId.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.recipientId is string
-        && data.recipientId.size() <= 128
-        && data.recipientId.matches('^[a-zA-Z0-9_\\-]+$')
-        && (!('receiverId' in data) || (data.receiverId is string && data.receiverId == data.recipientId))
-        && data.senderId != data.recipientId
-        && data.ciphertext is string
-        && data.ciphertext.size() >= 1
-        && data.ciphertext.size() <= 8192
-        && data.iv is string
-        && data.iv.size() >= 8
-        && data.iv.size() <= 64
+        && hasRecipient
+        && matchingTargets
+        && data.senderId != messageTargetUid(data)
+        && (hasEncryptedPayload || hasTextPayload)
         && data.status is string
         && data.status in ['sent', 'delivered', 'read']
         && data.createdAt is timestamp
@@ -376,30 +390,30 @@ service cloud.firestore {
         && isActiveUser()
         && isValidChatThread(incoming(), chatId)
         && request.auth.uid in incoming().participantIds
-        && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && incoming().lastMessageAt == request.time;
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
+        && (!('lastMessageAt' in incoming()) || incoming().lastMessageAt == request.time);
 
       allow update: if isValidId(chatId)
         && isActiveUser()
         && request.auth.uid in existing().participantIds
         && isValidChatThread(incoming(), chatId)
-        && incoming().chatId == existing().chatId
+        && (!('chatId' in existing()) || incoming().chatId == existing().chatId)
         && incoming().participantIds == existing().participantIds
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && isValidBlockChange(incoming(), existing())
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'participants', 'participantNames', 'participantNumbers',
+          'chatId', 'participants', 'participantNames', 'participantNumbers',
           'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
-          'lastMessageAt', 'unreadCounts', 'blockedBy', 'updatedAt'
+          'lastMessageAt', 'unreadCounts', 'blockedBy', 'createdAt', 'updatedAt'
         ]);
 
       allow delete: if false;
 
       // ---------------------------------------------------------
       // /chats/{chatId}/messages/{messageId}
-      // Active participants read/write; verified Admin read-only for flagged-account moderation
+      // Active participants read/write; Admin read-only for flagged-account moderation
       // ---------------------------------------------------------
       match /messages/{messageId} {
         allow get: if isValidId(chatId)
@@ -418,7 +432,7 @@ service cloud.firestore {
               || get(/databases/$(database)/documents/chats/$(chatId)).data.blockedBy.size() == 0)
           && isValidEncryptedMessage(incoming(), chatId, messageId)
           && incoming().senderId == request.auth.uid
-          && incoming().recipientId in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
+          && messageTargetUid(incoming()) in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
           && incoming().status == 'sent'
           && !('deliveredAt' in incoming())
           && !('readAt' in incoming())

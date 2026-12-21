@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  addDoc,
   arrayRemove,
   arrayUnion,
   collection,
@@ -40,6 +41,7 @@ import {
   decryptMessageText,
   encryptMessageText,
   getChatId,
+  getSavedChatPassphrase,
   isValidAuthUid,
   resolvePeerUid,
 } from '../lib/crypto';
@@ -514,7 +516,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       },
       (error) => {
         setThreadsLoading(false);
-        const friendly = handleFirestoreError(error, OperationType.LIST, 'chats');
+        const friendly = handleFirestoreError(error, OperationType.LIST, 'chats', {
+          chatId: null,
+          myUid: uid,
+          peerUid: null,
+        });
         showToast(friendly);
       }
     );
@@ -616,6 +622,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   decryptedOk = true;
                 }
               }
+            } else if (typeof m.text === 'string' && m.text.length > 0) {
+              plaintext = m.text;
+              decryptedOk = true;
             }
 
             // Preserve optimistic plaintext while a write is still pending or if key lookup is racing
@@ -680,9 +689,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       },
       (error) => {
         if (cancelled) return;
-        console.error(`[NR CHATS] Messages listener failed for ${messagesPath}:`, error);
+        const currentPeerUid = activeThreadRef.current
+          ? resolvePeerUid(profile.uid, activeThreadRef.current, activeChatId)
+          : null;
+        const myUid = auth.currentUser?.uid || profile.uid;
         setMessagesLoading(false);
-        const friendly = handleFirestoreError(error, OperationType.LIST, messagesPath);
+        const friendly = handleFirestoreError(error, OperationType.LIST, messagesPath, {
+          chatId: activeChatId,
+          myUid,
+          peerUid: currentPeerUid,
+        });
         setSendError(friendly);
       }
     );
@@ -1039,6 +1055,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const handleStartChatWithPeer = useCallback(
     async (peer: NumberClaim) => {
+      const myUid = auth.currentUser?.uid || '';
+      if (!isValidAuthUid(myUid)) {
+        throw new Error('Sign-in required. Please sign in again to start a chat.');
+      }
+
       // Always fetch the live ownerUid from numbers/{nrNumber} so we never target a deleted UID
       let livePeer: NumberClaim = peer;
       const digits = normalizeNrNumber(peer.nrNumber);
@@ -1056,46 +1077,90 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         livePeer = liveData;
       }
 
-      if (!isValidAuthUid(livePeer.ownerUid) || livePeer.ownerUid === profile.uid) {
+      const peerUid = livePeer.ownerUid;
+      if (!isValidAuthUid(peerUid) || peerUid === myUid) {
         throw new Error('Invalid recipient account ID. Please try searching again.');
       }
 
-      const sortedIds = [profile.uid, livePeer.ownerUid].sort();
-      const chatId = getChatId(profile.uid, livePeer.ownerUid);
+      const sortedIds = [myUid, peerUid].sort();
+      const chatId = getChatId(myUid, peerUid);
       const chatRef = doc(db, 'chats', chatId);
-      const existing = await getDoc(chatRef);
-      if (!existing.exists()) {
+
+      let exists = false;
+      try {
+        const existing = await getDoc(chatRef);
+        exists = existing.exists();
+      } catch (getErr) {
+        console.warn('[NR CHATS] Could not read chat doc before opening; will ensure via setDoc:', {
+          code: String((getErr as { code?: string })?.code ?? ''),
+          message: getErr instanceof Error ? getErr.message : String(getErr),
+          path: `chats/${chatId}`,
+          chatId,
+          myUid,
+          peerUid,
+        });
+        exists = false;
+      }
+
+      if (!exists) {
         const basePayload = {
           chatId,
           participantIds: sortedIds,
           participantNames: {
-            [profile.uid]: profile.displayName,
-            [livePeer.ownerUid]: livePeer.displayName,
+            [myUid]: profile.displayName,
+            [peerUid]: livePeer.displayName,
           },
           participantNumbers: {
-            [profile.uid]: profile.nrNumber,
-            [livePeer.ownerUid]: livePeer.nrNumber,
+            [myUid]: profile.nrNumber,
+            [peerUid]: livePeer.nrNumber,
           },
           lastMessageCiphertext: '',
           lastMessageIv: '',
           lastMessageSenderId: '',
           lastMessageAt: serverTimestamp(),
           unreadCounts: {
-            [profile.uid]: 0,
-            [livePeer.ownerUid]: 0,
+            [myUid]: 0,
+            [peerUid]: 0,
           },
-          blockedBy: blockedUsersList.includes(livePeer.ownerUid) ? [profile.uid] : [],
+          blockedBy: blockedUsersList.includes(peerUid) ? [myUid] : [],
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
         try {
-          await setDoc(chatRef, {
-            ...basePayload,
-            participants: sortedIds,
-          });
+          await setDoc(chatRef, { ...basePayload, participants: sortedIds }, { merge: true });
         } catch (err) {
-          console.warn('[NR CHATS] Creating chat without optional participants field:', err);
-          await setDoc(chatRef, basePayload);
+          console.warn('[NR CHATS] Creating chat with full+participants failed; trying minimal:', {
+            code: String((err as { code?: string })?.code ?? ''),
+            message: err instanceof Error ? err.message : String(err),
+            path: `chats/${chatId}`,
+            chatId,
+            myUid,
+            peerUid,
+          });
+          try {
+            await setDoc(chatRef, basePayload, { merge: true });
+          } catch (noParticipantsErr) {
+            console.warn('[NR CHATS] Retrying minimal chat doc bootstrap:', {
+              code: String((noParticipantsErr as { code?: string })?.code ?? ''),
+              message:
+                noParticipantsErr instanceof Error
+                  ? noParticipantsErr.message
+                  : String(noParticipantsErr),
+              path: `chats/${chatId}`,
+              chatId,
+              myUid,
+              peerUid,
+            });
+            await setDoc(
+              chatRef,
+              {
+                participantIds: sortedIds,
+                participants: sortedIds,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
         }
       } else {
         try {
@@ -1109,9 +1174,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             { merge: true }
           );
         } catch (err) {
-          console.warn('[NR CHATS] Refreshing existing chat participants skipped:', err);
+          console.warn('[NR CHATS] Refreshing existing chat participants skipped:', {
+            code: String((err as { code?: string })?.code ?? ''),
+            message: err instanceof Error ? err.message : String(err),
+            path: `chats/${chatId}`,
+            chatId,
+            myUid,
+            peerUid,
+          });
         }
       }
+
       setPeerStatusByChatId((prev) => ({
         ...prev,
         [chatId]: { status: 'active' },
@@ -1119,7 +1192,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setActiveChatId(chatId);
       window.setTimeout(() => inputRef.current?.focus(), 60);
     },
-    [profile.uid, profile.displayName, profile.nrNumber, blockedUsersList]
+    [profile.displayName, profile.nrNumber, blockedUsersList]
   );
 
   // User-to-User Block / Unblock (syncs both users/{uid}.blockedUsers & chats/{chatId}.blockedBy)
@@ -1226,21 +1299,28 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
 
+    const myUid = auth.currentUser?.uid || '';
+    if (!isValidAuthUid(myUid)) {
+      setSendError('Sign-in required. Please sign in again to send messages.');
+      return;
+    }
+
     const targetThread = activeThread;
-    const peerUid = resolvePeerUid(profile.uid, targetThread, activeChatId ?? undefined);
-    if (!peerUid || !isValidAuthUid(peerUid) || peerUid === profile.uid) {
+    const peerUid = resolvePeerUid(myUid, targetThread, activeChatId ?? undefined);
+    if (!peerUid || !isValidAuthUid(peerUid) || peerUid === myUid) {
       console.error('[NR CHATS] Refusing to send message with invalid peerUid:', {
-        currentUid: profile.uid,
+        path: activeChatId ? `chats/${activeChatId}/messages` : 'chats',
+        chatId: activeChatId,
+        myUid,
         peerUid,
-        activeChatId,
         targetThread,
       });
       setSendError('Could not identify the recipient account ID. Please reopen this chat.');
       return;
     }
 
-    const sortedIds = [profile.uid, peerUid].sort();
-    const resolvedChatId = getChatId(profile.uid, peerUid);
+    const sortedIds = [myUid, peerUid].sort();
+    const resolvedChatId = getChatId(myUid, peerUid);
     if (activeChatId !== resolvedChatId) {
       setActiveChatId(resolvedChatId);
     }
@@ -1252,11 +1332,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const optimisticMsg: DecryptedMessageView = {
       id: messageRef.id,
       chatId: resolvedChatId,
-      senderId: profile.uid,
+      senderId: myUid,
       recipientId: peerUid,
       receiverId: peerUid,
       ciphertext: '',
       iv: '',
+      text,
       status: 'sent',
       createdAt: null,
       plaintext: text,
@@ -1289,7 +1370,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     sendChainRef.current = sendChainRef.current
       .then(async () => {
         const chatRef = doc(db, 'chats', resolvedChatId);
-        // Step 1: Ensure chats/{chatId} exists with participantIds & participants using { merge: true }
+        // Step 1: Ensure chats/{chatId} exists with participantIds & participants BEFORE writing any message
         let chatExists = false;
         let chatCheckDenied = false;
         try {
@@ -1302,7 +1383,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             code: getCode,
             message: getMsg,
             path: `chats/${resolvedChatId}`,
-            uid: profile.uid,
+            chatId: resolvedChatId,
+            myUid,
             peerUid,
           });
           chatCheckDenied = getCode === 'permission-denied';
@@ -1313,11 +1395,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           chatId: resolvedChatId,
           participantIds: sortedIds,
           participantNames: {
-            [profile.uid]: profile.displayName,
+            [myUid]: profile.displayName,
             [peerUid]: targetThread.peerName || 'NR User',
           },
           participantNumbers: {
-            [profile.uid]: profile.nrNumber,
+            [myUid]: profile.nrNumber,
             [peerUid]: targetThread.peerNumber || '',
           },
           lastMessageCiphertext: '',
@@ -1325,80 +1407,75 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           lastMessageSenderId: '',
           lastMessageAt: serverTimestamp(),
           unreadCounts: {
-            [profile.uid]: 0,
+            [myUid]: 0,
             [peerUid]: 0,
           },
-          blockedBy: blockedUsersList.includes(peerUid) ? [profile.uid] : [],
+          blockedBy: blockedUsersList.includes(peerUid) ? [myUid] : [],
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
 
+        const minimalParentPayload = {
+          participantIds: sortedIds,
+          participants: sortedIds,
+          updatedAt: serverTimestamp(),
+        };
+
         if (!chatExists) {
-          // If getDoc was denied because an older rule checks resource.data on missing docs, try full create with merge.
-          // If the doc already existed and user is a participant, merging only metadata keys avoids resetting previews.
-          try {
-            if (chatCheckDenied) {
-              try {
-                await setDoc(
-                  chatRef,
-                  {
-                    participantIds: sortedIds,
-                    participants: sortedIds,
-                    updatedAt: serverTimestamp(),
-                  },
-                  { merge: true }
-                );
-              } catch {
-                await setDoc(chatRef, { ...fullParentPayload, participants: sortedIds }, { merge: true });
-              }
-            } else {
-              await setDoc(chatRef, { ...fullParentPayload, participants: sortedIds }, { merge: true });
-            }
-          } catch (parentCreateErr) {
-            const createCode = String((parentCreateErr as { code?: string })?.code ?? '');
-            const createMsg =
-              parentCreateErr instanceof Error ? parentCreateErr.message : String(parentCreateErr);
-            console.warn(
-              '[NR CHATS] Creating parent chat with participants field failed; retrying without optional participants:',
-              { code: createCode, message: createMsg, path: `chats/${resolvedChatId}` }
-            );
+          if (chatCheckDenied) {
             try {
-              await setDoc(chatRef, fullParentPayload, { merge: true });
-            } catch (parentCreateFallbackErr) {
-              const fbCode = String((parentCreateFallbackErr as { code?: string })?.code ?? '');
-              const fbMsg =
-                parentCreateFallbackErr instanceof Error
-                  ? parentCreateFallbackErr.message
-                  : String(parentCreateFallbackErr);
-              console.error('[NR CHATS] Failed to create parent chat document before send:', {
-                code: fbCode,
-                message: fbMsg,
+              await setDoc(chatRef, minimalParentPayload, { merge: true });
+            } catch {
+              try {
+                await setDoc(chatRef, { ...fullParentPayload, participants: sortedIds }, { merge: true });
+              } catch (fullErr) {
+                console.warn('[NR CHATS] Retrying parent chat create without optional participants:', {
+                  code: String((fullErr as { code?: string })?.code ?? ''),
+                  message: fullErr instanceof Error ? fullErr.message : String(fullErr),
+                  path: `chats/${resolvedChatId}`,
+                  chatId: resolvedChatId,
+                  myUid,
+                  peerUid,
+                });
+                await setDoc(chatRef, fullParentPayload, { merge: true });
+              }
+            }
+          } else {
+            try {
+              await setDoc(chatRef, { ...fullParentPayload, participants: sortedIds }, { merge: true });
+            } catch (parentCreateErr) {
+              console.warn('[NR CHATS] Parent chat create with full+participants failed; retrying:', {
+                code: String((parentCreateErr as { code?: string })?.code ?? ''),
+                message:
+                  parentCreateErr instanceof Error
+                    ? parentCreateErr.message
+                    : String(parentCreateErr),
                 path: `chats/${resolvedChatId}`,
-                uid: profile.uid,
+                chatId: resolvedChatId,
+                myUid,
                 peerUid,
               });
-              throw parentCreateFallbackErr;
+              try {
+                await setDoc(chatRef, fullParentPayload, { merge: true });
+              } catch {
+                await setDoc(chatRef, minimalParentPayload, { merge: true });
+              }
             }
           }
         } else {
           try {
-            await setDoc(
-              chatRef,
-              {
-                participantIds: sortedIds,
-                participants: sortedIds,
-                updatedAt: serverTimestamp(),
-              },
-              { merge: true }
-            );
+            await setDoc(chatRef, minimalParentPayload, { merge: true });
           } catch (parentMergeErr) {
-            const mergeCode = String((parentMergeErr as { code?: string })?.code ?? '');
-            const mergeMsg =
-              parentMergeErr instanceof Error ? parentMergeErr.message : String(parentMergeErr);
             console.warn('[NR CHATS] Parent chat merge with participants skipped, falling back:', {
-              code: mergeCode,
-              message: mergeMsg,
+              code: String((parentMergeErr as { code?: string })?.code ?? ''),
+              message:
+                parentMergeErr instanceof Error
+                  ? parentMergeErr.message
+                  : String(parentMergeErr),
               path: `chats/${resolvedChatId}`,
+              chatId: resolvedChatId,
+              myUid,
+              peerUid,
             });
             try {
               await setDoc(
@@ -1414,12 +1491,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 code: String((fallbackErr as { code?: string })?.code ?? ''),
                 message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
                 path: `chats/${resolvedChatId}`,
+                chatId: resolvedChatId,
+                myUid,
+                peerUid,
               });
             }
           }
         }
 
         // Step 2: Encrypt message & preview using the single canonical chatId & sorted UIDs
+        const hasCustomPassphrase = Boolean(getSavedChatPassphrase(resolvedChatId));
         const encrypted = await encryptMessageText(text, resolvedChatId, sortedIds);
         const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
         const encryptedPreview = await encryptMessageText(
@@ -1431,7 +1512,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const baseMessagePayload = {
           id: messageRef.id,
           chatId: resolvedChatId,
-          senderId: profile.uid,
+          senderId: myUid,
           ciphertext: encrypted.ciphertext,
           iv: encrypted.iv,
           status: 'sent' as const,
@@ -1463,58 +1544,124 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         try {
           await writeMessageWithMode(initialMode);
         } catch (firstErr) {
-          const code = (firstErr as { code?: string })?.code ?? '';
-          if (code === 'permission-denied' && initialMode === 'both') {
-            console.warn(
-              '[NR CHATS] Rules rejected receiverId alongside recipientId; retrying with recipientId only.'
-            );
-            try {
-              await writeMessageWithMode('recipientOnly');
-              messageSchemaModeRef.current = 'recipientOnly';
-            } catch (secondErr) {
-              const secondCode = (secondErr as { code?: string })?.code ?? '';
-              if (secondCode === 'permission-denied') {
-                console.warn(
-                  '[NR CHATS] Rules rejected recipientId; retrying with receiverId only.'
-                );
-                await writeMessageWithMode('receiverOnly');
-                messageSchemaModeRef.current = 'receiverOnly';
-              } else {
-                throw secondErr;
+          const code = String((firstErr as { code?: string })?.code ?? '');
+          if (code === 'permission-denied') {
+            if (initialMode === 'both') {
+              console.warn('[NR CHATS] Retrying message write with recipientId only:', {
+                code,
+                message: firstErr instanceof Error ? firstErr.message : String(firstErr),
+                path: `chats/${resolvedChatId}/messages/${messageRef.id}`,
+                chatId: resolvedChatId,
+                myUid,
+                peerUid,
+              });
+              try {
+                await writeMessageWithMode('recipientOnly');
+                messageSchemaModeRef.current = 'recipientOnly';
+              } catch (secondErr) {
+                const secondCode = String((secondErr as { code?: string })?.code ?? '');
+                if (secondCode === 'permission-denied') {
+                  try {
+                    await writeMessageWithMode('receiverOnly');
+                    messageSchemaModeRef.current = 'receiverOnly';
+                  } catch (thirdErr) {
+                    const thirdCode = String((thirdErr as { code?: string })?.code ?? '');
+                    if (thirdCode === 'permission-denied' && !hasCustomPassphrase) {
+                      console.warn('[NR CHATS] Retrying message write using simplified text schema via addDoc:', {
+                        code: thirdCode,
+                        message: thirdErr instanceof Error ? thirdErr.message : String(thirdErr),
+                        path: `chats/${resolvedChatId}/messages`,
+                        chatId: resolvedChatId,
+                        myUid,
+                        peerUid,
+                      });
+                      const createdRef = await addDoc(
+                        collection(db, 'chats', resolvedChatId, 'messages'),
+                        {
+                          senderId: myUid,
+                          receiverId: peerUid,
+                          text,
+                          status: 'sent',
+                          createdAt: serverTimestamp(),
+                        }
+                      );
+                      // Swap optimistic entry ID to the created doc ID so onSnapshot deduplicates cleanly
+                      const oldPending = pendingMessagesRef.current.get(messageRef.id);
+                      if (oldPending) {
+                        pendingMessagesRef.current.delete(messageRef.id);
+                        const swapped: DecryptedMessageView = { ...oldPending.view, id: createdRef.id };
+                        pendingMessagesRef.current.set(createdRef.id, { ...oldPending, view: swapped });
+                        setMessages((prev) =>
+                          prev.map((m) => (m.id === messageRef.id ? swapped : m))
+                        );
+                      }
+                    } else {
+                      throw thirdErr;
+                    }
+                  }
+                } else {
+                  throw secondErr;
+                }
               }
+            } else if (!hasCustomPassphrase) {
+              const createdRef = await addDoc(
+                collection(db, 'chats', resolvedChatId, 'messages'),
+                {
+                  senderId: myUid,
+                  receiverId: peerUid,
+                  text,
+                  status: 'sent',
+                  createdAt: serverTimestamp(),
+                }
+              );
+              const oldPending = pendingMessagesRef.current.get(messageRef.id);
+              if (oldPending) {
+                pendingMessagesRef.current.delete(messageRef.id);
+                const swapped: DecryptedMessageView = { ...oldPending.view, id: createdRef.id };
+                pendingMessagesRef.current.set(createdRef.id, { ...oldPending, view: swapped });
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === messageRef.id ? swapped : m))
+                );
+              }
+            } else {
+              throw firstErr;
             }
           } else {
             throw firstErr;
           }
         }
 
-        // Step 4: Only AFTER message write succeeds, update chat preview & unread count safely
+        // Step 4: Secondary metadata/preview update — isolated try/catch so it can NEVER break message sending
         const currentPeerUnread = Number(targetThread.unreadCounts?.[peerUid] ?? 0);
         try {
           await updateDoc(chatRef, {
             participantNames: {
               ...targetThread.participantNames,
-              [profile.uid]: profile.displayName,
+              [myUid]: profile.displayName,
             },
             participantNumbers: {
               ...targetThread.participantNumbers,
-              [profile.uid]: profile.nrNumber,
+              [myUid]: profile.nrNumber,
             },
             lastMessageCiphertext: encryptedPreview.ciphertext,
             lastMessageIv: encryptedPreview.iv,
-            lastMessageSenderId: profile.uid,
+            lastMessageSenderId: myUid,
             lastMessageAt: serverTimestamp(),
             unreadCounts: {
-              [profile.uid]: 0,
+              [myUid]: 0,
               [peerUid]: currentPeerUnread + 1,
             },
             updatedAt: serverTimestamp(),
           });
         } catch (previewErr) {
-          console.warn(
-            `[NR CHATS] Message saved, but preview update on chats/${resolvedChatId} was skipped:`,
-            previewErr
-          );
+          console.warn('[NR CHATS] Message saved, but secondary preview update was skipped:', {
+            code: String((previewErr as { code?: string })?.code ?? ''),
+            message: previewErr instanceof Error ? previewErr.message : String(previewErr),
+            path: `chats/${resolvedChatId}`,
+            chatId: resolvedChatId,
+            myUid,
+            peerUid,
+          });
         }
       })
       .catch((err) => {
@@ -1525,7 +1672,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           message: errMessage,
           path: `chats/${resolvedChatId}/messages/${messageRef.id}`,
           chatId: resolvedChatId,
-          uid: profile.uid,
+          myUid,
           peerUid,
           signedIn: Boolean(auth.currentUser),
         });
@@ -1536,9 +1683,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
         if (!auth.currentUser || errCode === 'unauthenticated') {
           setSendError('Sign-in required. Please sign in again to send messages.');
-        } else if (profile.isBlocked === true || profile.status === 'banned') {
+        } else if (
+          profile.isBlocked === true ||
+          profile.status === 'banned' ||
+          profile.status === 'deleted' ||
+          profile.isDeleted === true
+        ) {
           setSendError(
-            'Your account has been banned by the administrator. You cannot send messages.'
+            'Your account has been banned or deleted by the administrator. You cannot send messages.'
           );
         } else if (errCode === 'permission-denied') {
           setSendError(

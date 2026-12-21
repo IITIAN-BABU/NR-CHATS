@@ -61,10 +61,11 @@ export interface EncryptedMessage {
   id: string;
   chatId: string;
   senderId: string;
-  recipientId: string;
+  recipientId?: string;
   receiverId?: string;
-  ciphertext: string;
-  iv: string;
+  ciphertext?: string;
+  iv?: string;
+  text?: string;
   status: MessageStatus;
   createdAt: Timestamp | null;
   deliveredAt?: Timestamp | null;

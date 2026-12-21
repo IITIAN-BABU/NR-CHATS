@@ -755,11 +755,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const raw = snap.docs.map((d) => d.data() as EncryptedMessage);
       const decoded = await Promise.all(
         raw.map(async (m) => {
+          if ((!m.ciphertext || !m.iv) && typeof m.text === 'string') {
+            return {
+              ...m,
+              plaintext: m.text,
+              decryptedOk: true,
+            } satisfies AuditMessageView;
+          }
           // Always pass empty string for customPassphrase so Admin checks strictly with default key
           const res = await decryptMessageText(
-            m.ciphertext,
-            m.iv,
-            m.chatId,
+            m.ciphertext || '',
+            m.iv || '',
+            m.chatId || thread.chatId,
             thread.participantIds,
             ''
           );

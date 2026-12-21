@@ -117,10 +117,17 @@ export function getFriendlyFirestoreError(
   }
 }
 
+export interface FirestoreErrorContext {
+  chatId?: string | null;
+  myUid?: string | null;
+  peerUid?: string | null;
+}
+
 export function logFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  context?: FirestoreErrorContext
 ): FirestoreErrorInfo {
   const code = String((error as { code?: string })?.code ?? '');
   const message = error instanceof Error ? error.message : String(error);
@@ -146,7 +153,9 @@ export function logFirestoreError(
     message,
     operationType,
     path,
-    uid: auth.currentUser?.uid ?? null,
+    chatId: context?.chatId ?? null,
+    myUid: context?.myUid ?? auth.currentUser?.uid ?? null,
+    peerUid: context?.peerUid ?? null,
     email: auth.currentUser?.email ?? null,
   });
   return errInfo;
@@ -155,9 +164,10 @@ export function logFirestoreError(
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  context?: FirestoreErrorContext
 ): string {
-  logFirestoreError(error, operationType, path);
+  logFirestoreError(error, operationType, path, context);
   return getFriendlyFirestoreError(error);
 }
 
