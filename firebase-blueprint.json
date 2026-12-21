@@ -42,6 +42,7 @@
       "properties": {
         "chatId": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "participantIds": { "type": "array" },
+        "participants": { "type": "array" },
         "participantNames": { "type": "object" },
         "participantNumbers": { "type": "object" },
         "lastMessageCiphertext": { "type": "string", "maxLength": 2048 },

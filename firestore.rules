@@ -125,7 +125,7 @@ service cloud.firestore {
           'lastMessageAt', 'unreadCounts', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'chatId', 'participantIds', 'participantNames', 'participantNumbers',
+          'chatId', 'participantIds', 'participants', 'participantNames', 'participantNumbers',
           'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
           'lastMessageAt', 'unreadCounts', 'blockedBy', 'createdAt', 'updatedAt'
         ])
@@ -140,6 +140,7 @@ service cloud.firestore {
         && data.participantIds[0].size() <= 128
         && data.participantIds[1].size() <= 128
         && data.participantIds[0] < data.participantIds[1]
+        && (!('participants' in data) || (data.participants is list && data.participants.size() == 2))
         && data.chatId == data.participantIds[0] + '_' + data.participantIds[1]
         && data.participantNames is map
         && data.participantNames.size() == 2
@@ -385,7 +386,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isValidBlockChange(incoming(), existing())
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'participantNames', 'participantNumbers',
+          'participants', 'participantNames', 'participantNumbers',
           'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
           'lastMessageAt', 'unreadCounts', 'blockedBy', 'updatedAt'
         ]);

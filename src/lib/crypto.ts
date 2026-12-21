@@ -29,9 +29,11 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-export function getCanonicalChatId(uidA: string, uidB: string): string {
+export function resolveChatId(uidA: string, uidB: string): string {
   return [uidA, uidB].sort().join('_');
 }
+
+export const getCanonicalChatId = resolveChatId;
 
 export function getPassphraseStorageKey(chatId: string): string {
   return `nr_chats_passphrase_${chatId}`;

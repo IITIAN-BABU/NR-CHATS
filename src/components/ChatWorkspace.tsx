@@ -39,7 +39,7 @@ import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import {
   decryptMessageText,
   encryptMessageText,
-  getCanonicalChatId,
+  resolveChatId,
 } from '../lib/crypto';
 import { db } from '../lib/firebaseConfig';
 import { getFriendlyFirestoreError, handleFirestoreError, OperationType } from '../lib/firestoreErrors';
@@ -198,6 +198,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const receiptAttemptedRef = useRef<Map<string, { delivered?: boolean; read?: boolean }>>(
     new Map()
   );
+  const pendingMessagesRef = useRef<
+    Map<string, { chatId: string; view: DecryptedMessageView; localOrderMs: number }>
+  >(new Map());
+  const activeThreadRef = useRef<DecryptedChatThread | null>(null);
 
   // Track whether this browser tab / PWA window is currently visible
   const [isTabActive, setIsTabActive] = useState<boolean>(() =>
@@ -368,13 +372,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const unsubscribe = onSnapshot(
       chatsQuery,
       async (snapshot) => {
-        const rawThreads = snapshot.docs.map((d) => d.data() as ChatThread);
-        const decryptedList = await Promise.all(
-          rawThreads.map(async (thread) => {
-            const peerUid = thread.participantIds.find((id) => id !== uid) ?? uid;
+        const mappedList = await Promise.all(
+          snapshot.docs.map(async (docSnap) => {
+            const thread = docSnap.data() as ChatThread;
+            const rawParticipantIds = Array.isArray(thread.participantIds)
+              ? thread.participantIds
+              : [];
+            const peerUid = rawParticipantIds.find((id) => id !== uid) ?? uid;
+            const sortedIds =
+              peerUid !== uid ? [uid, peerUid].sort() : [uid];
+            const resolvedChatId =
+              peerUid !== uid
+                ? resolveChatId(uid, peerUid)
+                : thread.chatId || docSnap.id;
             const peerName = thread.participantNames?.[peerUid] || 'NR User';
             const peerNumber = thread.participantNumbers?.[peerUid] || '';
-            const isLocked = Boolean(lockedChatsMap[thread.chatId]);
+            const isLocked = Boolean(lockedChatsMap[resolvedChatId]);
             const blockedBy = thread.blockedBy ?? [];
             const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
             const blockedByPeer = blockedBy.includes(peerUid);
@@ -385,24 +398,49 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 : await decryptMessageText(
                     thread.lastMessageCiphertext,
                     thread.lastMessageIv,
-                    thread.chatId,
-                    thread.participantIds
+                    resolvedChatId,
+                    sortedIds
                   );
 
             return {
-              ...thread,
-              peerUid,
-              peerName,
-              peerNumber,
-              lastMessagePreview: previewResult.text,
-              lastMessageOk: previewResult.ok,
-              unreadCount: Number(thread.unreadCounts?.[uid] ?? 0),
-              blockedByMe,
-              blockedByPeer,
-              isLocked,
-            } satisfies DecryptedChatThread;
+              isCanonicalDoc: docSnap.id === resolvedChatId,
+              thread: {
+                ...thread,
+                chatId: resolvedChatId,
+                participantIds: sortedIds,
+                peerUid,
+                peerName,
+                peerNumber,
+                lastMessagePreview: previewResult.text,
+                lastMessageOk: previewResult.ok,
+                unreadCount: Number(thread.unreadCounts?.[uid] ?? 0),
+                blockedByMe,
+                blockedByPeer,
+                isLocked,
+              } satisfies DecryptedChatThread,
+            };
           })
         );
+
+        // Deduplicate by resolvedChatId, preferring the canonical docId or newer lastMessageAt
+        const dedupedMap = new Map<string, { isCanonicalDoc: boolean; thread: DecryptedChatThread }>();
+        for (const entry of mappedList) {
+          const existing = dedupedMap.get(entry.thread.chatId);
+          if (!existing) {
+            dedupedMap.set(entry.thread.chatId, entry);
+            continue;
+          }
+          const existingTime = existing.thread.lastMessageAt?.toMillis() ?? 0;
+          const nextTime = entry.thread.lastMessageAt?.toMillis() ?? 0;
+          if (
+            (entry.isCanonicalDoc && !existing.isCanonicalDoc) ||
+            (entry.isCanonicalDoc === existing.isCanonicalDoc && nextTime > existingTime)
+          ) {
+            dedupedMap.set(entry.thread.chatId, entry);
+          }
+        }
+
+        const decryptedList = Array.from(dedupedMap.values()).map((e) => e.thread);
         decryptedList.sort((a, b) => {
           const timeA = a.lastMessageAt?.toMillis() ?? 0;
           const timeB = b.lastMessageAt?.toMillis() ?? 0;
@@ -464,50 +502,162 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     () => threads.find((t) => t.chatId === activeChatId) ?? null,
     [threads, activeChatId]
   );
+  activeThreadRef.current = activeThread;
 
-  // If the active thread becomes locked while not unlocked for this session, hide messages
-  const activeIsUnlocked = activeThread
-    ? !activeThread.isLocked || unlockedChatIds.has(activeThread.chatId)
+  // Compute lock state directly from activeChatId so message subscription never stalls waiting on activeThread
+  const activeIsUnlocked = activeChatId
+    ? !lockedChatsMap[activeChatId] || unlockedChatIds.has(activeChatId)
     : false;
 
-  // Real-time messages listener for the active unlocked conversation
+  // Real-time messages listener for the active unlocked conversation.
+  // Merges optimistic/pending writes (hasPendingWrites) by id so newly sent messages never vanish before serverTimestamp resolves.
   useEffect(() => {
-    if (!activeChatId || !activeThread || !activeIsUnlocked) {
+    if (!activeChatId || !activeIsUnlocked) {
       setMessages([]);
+      setMessagesLoading(false);
       return;
     }
 
+    let cancelled = false;
     setMessagesLoading(true);
+    setSendError(null);
     const messagesPath = `chats/${activeChatId}/messages`;
-    const q = query(collection(db, messagesPath), orderBy('createdAt', 'asc'), limit(150));
+    const q = query(collection(db, 'chats', activeChatId, 'messages'), orderBy('createdAt', 'asc'), limit(200));
 
-    const participantIds = activeThread.participantIds;
+    // Show any already-pending optimistic messages immediately for this thread
+    const initialPending = Array.from(pendingMessagesRef.current.values())
+      .filter((entry) => entry.chatId === activeChatId)
+      .sort((a, b) => a.localOrderMs - b.localOrderMs)
+      .map((entry) => entry.view);
+    if (initialPending.length > 0) {
+      setMessages(initialPending);
+    }
+
     const unsubscribe = onSnapshot(
       q,
+      { includeMetadataChanges: true },
       async (snapshot) => {
-        const rawMsgs = snapshot.docs.map((d) => d.data() as EncryptedMessage);
-        const decrypted = await Promise.all(
-          rawMsgs.map(async (m) => {
-            const res = await decryptMessageText(m.ciphertext, m.iv, m.chatId, participantIds);
+        if (cancelled) return;
+
+        const currentThread = activeThreadRef.current;
+        const participantIds =
+          currentThread && currentThread.chatId === activeChatId && currentThread.participantIds.length >= 2
+            ? [...currentThread.participantIds].sort()
+            : activeChatId.includes('_')
+            ? activeChatId.split('_').sort()
+            : [profile.uid];
+
+        const mergedById = new Map<
+          string,
+          { view: DecryptedMessageView; orderMs: number | null; fallbackOrderMs: number }
+        >();
+
+        const decryptedEntries = await Promise.all(
+          snapshot.docs.map(async (docSnap, idx) => {
+            const m = docSnap.data() as EncryptedMessage;
+            const msgId = m.id || docSnap.id;
+            const isPending = docSnap.metadata.hasPendingWrites || !m.createdAt;
+            const pendingEntry = pendingMessagesRef.current.get(msgId);
+            const effectiveChatId = m.chatId || activeChatId;
+
+            let plaintext = '';
+            let decryptedOk = false;
+
+            if (m.ciphertext && m.iv) {
+              const res = await decryptMessageText(
+                m.ciphertext,
+                m.iv,
+                effectiveChatId,
+                participantIds
+              );
+              plaintext = res.text;
+              decryptedOk = res.ok;
+            }
+
+            // Preserve optimistic plaintext while a write is still pending or if key lookup is racing
+            if ((!decryptedOk || !plaintext) && pendingEntry?.view.plaintext) {
+              plaintext = pendingEntry.view.plaintext;
+              decryptedOk = true;
+            }
+
+            const resolvedMs =
+              typeof m.createdAt?.toMillis === 'function' ? m.createdAt.toMillis() : null;
+
+            let fallbackOrderMs = pendingEntry?.localOrderMs;
+            if (resolvedMs === null && fallbackOrderMs === undefined) {
+              fallbackOrderMs = Date.now() + idx;
+            }
+
+            // Remove from pending cache once server has confirmed the write with a real timestamp
+            if (!docSnap.metadata.hasPendingWrites && resolvedMs !== null) {
+              pendingMessagesRef.current.delete(msgId);
+            }
+
             return {
-              ...m,
-              plaintext: res.text,
-              decryptedOk: res.ok,
-            } satisfies DecryptedMessageView;
+              msgId,
+              isPending,
+              orderMs: resolvedMs,
+              fallbackOrderMs: fallbackOrderMs ?? Date.now() + idx,
+              view: {
+                ...m,
+                id: msgId,
+                chatId: effectiveChatId,
+                status: m.status || 'sent',
+                plaintext: decryptedOk ? plaintext : plaintext || 'Unable to decrypt message',
+                decryptedOk,
+              } satisfies DecryptedMessageView,
+            };
           })
         );
-        setMessages(decrypted);
+
+        if (cancelled) return;
+
+        for (const item of decryptedEntries) {
+          mergedById.set(item.msgId, {
+            view: item.view,
+            orderMs: item.orderMs,
+            fallbackOrderMs: item.fallbackOrderMs,
+          });
+        }
+
+        // Keep any still-in-flight optimistic messages not yet echoed by the snapshot
+        for (const [pendingId, pendingEntry] of pendingMessagesRef.current.entries()) {
+          if (pendingEntry.chatId !== activeChatId) continue;
+          if (!mergedById.has(pendingId)) {
+            mergedById.set(pendingId, {
+              view: pendingEntry.view,
+              orderMs: null,
+              fallbackOrderMs: pendingEntry.localOrderMs,
+            });
+          }
+        }
+
+        const merged = Array.from(mergedById.values());
+        merged.sort((a, b) => {
+          if (a.orderMs !== null && b.orderMs !== null) {
+            return a.orderMs - b.orderMs;
+          }
+          if (a.orderMs !== null && b.orderMs === null) return -1;
+          if (a.orderMs === null && b.orderMs !== null) return 1;
+          return a.fallbackOrderMs - b.fallbackOrderMs;
+        });
+
+        setMessages(merged.map((entry) => entry.view));
         setMessagesLoading(false);
       },
       (error) => {
+        if (cancelled) return;
+        console.error(`[NR CHATS] Messages listener failed for ${messagesPath}:`, error);
         setMessagesLoading(false);
         const friendly = handleFirestoreError(error, OperationType.LIST, messagesPath);
         setSendError(friendly);
       }
     );
 
-    return unsubscribe;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [activeChatId, activeIsUnlocked, profile.uid, cryptoRevision]);
 
   // Delivery & Read Receipts — runs only when chat is open, unlocked, and tab is visible.
@@ -734,11 +884,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const handleOpenThread = (thread: DecryptedChatThread) => {
     setRowMenuChatId(null);
     setShowHeaderMenu(false);
-    if (thread.isLocked && !unlockedChatIds.has(thread.chatId)) {
-      setLockModalState({ mode: 'unlock', thread, openAfterUnlock: true });
+    const resolvedChatId =
+      thread.peerUid && thread.peerUid !== profile.uid
+        ? resolveChatId(profile.uid, thread.peerUid)
+        : thread.chatId;
+    if (thread.isLocked && !unlockedChatIds.has(resolvedChatId)) {
+      setLockModalState({ mode: 'unlock', thread: { ...thread, chatId: resolvedChatId }, openAfterUnlock: true });
       return;
     }
-    setActiveChatId(thread.chatId);
+    setActiveChatId(resolvedChatId);
   };
 
   const handleCopyOwnNumber = async () => {
@@ -754,12 +908,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const handleStartChatWithPeer = useCallback(
     async (peer: NumberClaim) => {
-      const chatId = getCanonicalChatId(profile.uid, peer.ownerUid);
+      const chatId = resolveChatId(profile.uid, peer.ownerUid);
       const chatRef = doc(db, 'chats', chatId);
       const existing = await getDoc(chatRef);
       if (!existing.exists()) {
         const sortedIds = [profile.uid, peer.ownerUid].sort();
-        await setDoc(chatRef, {
+        const basePayload = {
           chatId,
           participantIds: sortedIds,
           participantNames: {
@@ -781,7 +935,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           blockedBy: blockedUsersList.includes(peer.ownerUid) ? [profile.uid] : [],
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        try {
+          await setDoc(chatRef, {
+            ...basePayload,
+            participants: sortedIds,
+          });
+        } catch (err) {
+          console.warn('[NR CHATS] Creating chat without optional participants field:', err);
+          await setDoc(chatRef, basePayload);
+        }
       }
       setActiveChatId(chatId);
       window.setTimeout(() => inputRef.current?.focus(), 60);
@@ -867,6 +1030,36 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     // Clear only the text immediately and keep focus right inside the input (no blur, no disable, no toast)
     const targetThread = activeThread;
+    const peerUid = targetThread.peerUid;
+    const sortedIds =
+      peerUid !== profile.uid ? [profile.uid, peerUid].sort() : [profile.uid];
+    const resolvedChatId =
+      peerUid !== profile.uid ? resolveChatId(profile.uid, peerUid) : targetThread.chatId;
+
+    // Create doc ref & optimistic pending entry synchronously so the bubble appears immediately
+    // and never vanishes while serverTimestamp() is resolving.
+    const messageRef = doc(collection(db, 'chats', resolvedChatId, 'messages'));
+    const localOrderMs = Date.now();
+    const optimisticMsg: DecryptedMessageView = {
+      id: messageRef.id,
+      chatId: resolvedChatId,
+      senderId: profile.uid,
+      recipientId: peerUid,
+      ciphertext: '',
+      iv: '',
+      status: 'sent',
+      createdAt: null,
+      plaintext: text,
+      decryptedOk: true,
+    };
+
+    pendingMessagesRef.current.set(messageRef.id, {
+      chatId: resolvedChatId,
+      view: optimisticMsg,
+      localOrderMs,
+    });
+    setMessages((prev) => (prev.some((m) => m.id === messageRef.id) ? prev : [...prev, optimisticMsg]));
+
     forceNextScrollRef.current = true;
     isNearBottomRef.current = true;
     setSendError(null);
@@ -885,26 +1078,51 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     // Chain outgoing writes sequentially so rapid Enter/Send taps preserve order without blocking typing
     sendChainRef.current = sendChainRef.current
       .then(async () => {
-        const encrypted = await encryptMessageText(
-          text,
-          targetThread.chatId,
-          targetThread.participantIds
-        );
+        // Parent chat doc safety: ensure participant membership is recorded before message write
+        const chatRef = doc(db, 'chats', resolvedChatId);
+        try {
+          await setDoc(
+            chatRef,
+            {
+              participantIds: sortedIds,
+              participants: sortedIds,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (parentErr) {
+          console.warn(
+            '[NR CHATS] Parent chat merge with participants skipped, falling back:',
+            parentErr
+          );
+          try {
+            await setDoc(
+              chatRef,
+              {
+                participantIds: sortedIds,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          } catch (fallbackErr) {
+            console.warn('[NR CHATS] Parent chat merge fallback warning:', fallbackErr);
+          }
+        }
+
+        const encrypted = await encryptMessageText(text, resolvedChatId, sortedIds);
         const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
         const encryptedPreview = await encryptMessageText(
           previewSnippet,
-          targetThread.chatId,
-          targetThread.participantIds
+          resolvedChatId,
+          sortedIds
         );
 
-        const messageRef = doc(collection(db, 'chats', targetThread.chatId, 'messages'));
-        const peerUid = targetThread.peerUid;
         const currentPeerUnread = Number(targetThread.unreadCounts?.[peerUid] ?? 0);
 
         const batch = writeBatch(db);
         batch.set(messageRef, {
           id: messageRef.id,
-          chatId: targetThread.chatId,
+          chatId: resolvedChatId,
           senderId: profile.uid,
           recipientId: peerUid,
           ciphertext: encrypted.ciphertext,
@@ -912,7 +1130,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           status: 'sent',
           createdAt: serverTimestamp(),
         });
-        batch.update(doc(db, 'chats', targetThread.chatId), {
+        batch.update(chatRef, {
           participantNames: {
             ...targetThread.participantNames,
             [profile.uid]: profile.displayName,
@@ -935,6 +1153,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         await batch.commit();
       })
       .catch((err) => {
+        console.error(`[NR CHATS] Failed to send message to chats/${resolvedChatId}/messages:`, err);
+        pendingMessagesRef.current.delete(messageRef.id);
+        setMessages((prev) => prev.filter((m) => m.id !== messageRef.id));
         setSendError(getFriendlyFirestoreError(err, 'Could not deliver message. Please try again.'));
       })
       .finally(() => {
@@ -1723,7 +1944,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           existingLock={lockedChatsMap[lockModalState.thread.chatId] ?? null}
           onClose={() => setLockModalState(null)}
           onUnlocked={() => {
-            const targetId = lockModalState.thread.chatId;
+            const targetId =
+              lockModalState.thread.peerUid && lockModalState.thread.peerUid !== profile.uid
+                ? resolveChatId(profile.uid, lockModalState.thread.peerUid)
+                : lockModalState.thread.chatId;
             setUnlockedChatIds((prev) => {
               const next = new Set(prev);
               next.add(targetId);

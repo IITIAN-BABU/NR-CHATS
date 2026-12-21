@@ -42,6 +42,7 @@ export interface NumberClaim {
 export interface ChatThread {
   chatId: string;
   participantIds: string[];
+  participants?: string[];
   participantNames: Record<string, string>;
   participantNumbers: Record<string, string>;
   lastMessageCiphertext: string;
