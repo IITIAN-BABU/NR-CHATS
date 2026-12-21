@@ -95,6 +95,54 @@ interface ChatWorkspaceProps {
   onSignOut: () => void;
 }
 
+interface MessageBubbleProps {
+  msg: DecryptedMessageView;
+  mine: boolean;
+}
+
+const MessageBubble = React.memo<MessageBubbleProps>(({ msg, mine }) => (
+  <div className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+    <div
+      className={`max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2 shadow-xs ${
+        mine
+          ? 'bg-emerald-600 text-white rounded-br-sm'
+          : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-bl-sm border border-slate-200/60 dark:border-slate-700/60'
+      }`}
+    >
+      <p
+        className={`text-[14px] leading-relaxed whitespace-pre-wrap break-words ${
+          !msg.decryptedOk ? 'italic opacity-85 flex items-center gap-1.5' : ''
+        }`}
+      >
+        {!msg.decryptedOk && <Lock className="h-3.5 w-3.5 shrink-0" />}
+        <span>{msg.plaintext}</span>
+      </p>
+      <div
+        className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${
+          mine ? 'text-emerald-100/90' : 'text-slate-400 dark:text-slate-400'
+        }`}
+      >
+        <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
+        {mine &&
+          (msg.status === 'read' ? (
+            <span title="Read" className="inline-flex">
+              <CheckCheck className="h-3.5 w-3.5 text-sky-300" aria-label="Read" />
+            </span>
+          ) : msg.status === 'delivered' ? (
+            <span title="Delivered" className="inline-flex">
+              <CheckCheck className="h-3.5 w-3.5 text-slate-200" aria-label="Delivered" />
+            </span>
+          ) : (
+            <span title="Sent" className="inline-flex">
+              <Check className="h-3.5 w-3.5 text-emerald-100/65" aria-label="Sent" />
+            </span>
+          ))}
+      </div>
+    </div>
+  </div>
+));
+MessageBubble.displayName = 'MessageBubble';
+
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   profile,
   emailVerified,
@@ -136,6 +184,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     openAfterUnlock?: boolean;
   } | null>(null);
 
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -143,6 +192,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const longPressTimerRef = useRef<number | null>(null);
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
   const prevChatIdForScrollRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef<number>(0);
+  const isNearBottomRef = useRef<boolean>(true);
+  const forceNextScrollRef = useRef<boolean>(false);
   const receiptAttemptedRef = useRef<Map<string, { delivered?: boolean; read?: boolean }>>(
     new Map()
   );
@@ -576,30 +628,108 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       top: container.scrollHeight,
       behavior,
     });
+    isNearBottomRef.current = true;
   }, []);
 
+  const handleFeedScroll = useCallback(() => {
+    const el = feedRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  }, []);
+
+  // Lock root chat shell directly to window.visualViewport via DOM ref (zero React re-renders, zero keyboard blink)
+  useEffect(() => {
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverscroll = document.body.style.overscrollBehavior;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overscrollBehavior = 'none';
+
+    const vv = window.visualViewport;
+    let rafId = 0;
+
+    const syncVisualViewport = () => {
+      const shell = shellRef.current;
+      if (!shell) return;
+      if (vv) {
+        shell.style.height = `${vv.height}px`;
+        shell.style.top = `${vv.offsetTop}px`;
+        shell.style.bottom = 'auto';
+      } else {
+        shell.style.height = '100dvh';
+        shell.style.top = '0px';
+        shell.style.bottom = '0px';
+      }
+
+      if (
+        isNearBottomRef.current ||
+        document.activeElement === inputRef.current
+      ) {
+        scrollToLatestMessage('auto');
+      }
+    };
+
+    const scheduleSync = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(syncVisualViewport);
+    };
+
+    syncVisualViewport();
+    if (vv) {
+      vv.addEventListener('resize', scheduleSync);
+      vv.addEventListener('scroll', scheduleSync);
+    }
+    window.addEventListener('resize', scheduleSync);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (vv) {
+        vv.removeEventListener('resize', scheduleSync);
+        vv.removeEventListener('scroll', scheduleSync);
+      }
+      window.removeEventListener('resize', scheduleSync);
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overscrollBehavior = prevBodyOverscroll;
+    };
+  }, [scrollToLatestMessage]);
+
+  // Smart auto-scroll when opening a chat, sending a message, or receiving a message while near bottom
   useEffect(() => {
     if (!activeChatId || !activeIsUnlocked) {
       prevChatIdForScrollRef.current = null;
+      prevMsgCountRef.current = 0;
       return;
     }
-    const switchedChat = prevChatIdForScrollRef.current !== activeChatId;
-    prevChatIdForScrollRef.current = activeChatId;
-    const raf = window.requestAnimationFrame(() => {
-      scrollToLatestMessage(switchedChat ? 'auto' : 'smooth');
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [messages.length, activeChatId, activeIsUnlocked, scrollToLatestMessage]);
 
-  // Keep latest message visible when the mobile virtual keyboard opens/resizes
-  useEffect(() => {
-    if (!activeChatId || !activeIsUnlocked || !window.visualViewport) return;
-    const handleViewportResize = () => {
-      window.requestAnimationFrame(() => scrollToLatestMessage('auto'));
+    const switchedChat = prevChatIdForScrollRef.current !== activeChatId;
+    const msgCountIncreased = messages.length > prevMsgCountRef.current;
+    prevChatIdForScrollRef.current = activeChatId;
+    prevMsgCountRef.current = messages.length;
+
+    const shouldScroll =
+      switchedChat ||
+      forceNextScrollRef.current ||
+      (msgCountIncreased && isNearBottomRef.current);
+
+    if (!shouldScroll) return;
+
+    const behavior: ScrollBehavior = switchedChat ? 'auto' : 'smooth';
+    forceNextScrollRef.current = false;
+
+    const raf = window.requestAnimationFrame(() => {
+      scrollToLatestMessage(behavior);
+    });
+    const settleTimer = window.setTimeout(() => {
+      scrollToLatestMessage('auto');
+    }, 80);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(settleTimer);
     };
-    window.visualViewport.addEventListener('resize', handleViewportResize);
-    return () => window.visualViewport?.removeEventListener('resize', handleViewportResize);
-  }, [activeChatId, activeIsUnlocked, scrollToLatestMessage]);
+  }, [messages.length, activeChatId, activeIsUnlocked, scrollToLatestMessage]);
 
   const handleOpenThread = (thread: DecryptedChatThread) => {
     setRowMenuChatId(null);
@@ -737,6 +867,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     // Clear only the text immediately and keep focus right inside the input (no blur, no disable, no toast)
     const targetThread = activeThread;
+    forceNextScrollRef.current = true;
+    isNearBottomRef.current = true;
     setSendError(null);
     setDraftText('');
     if (inputRef.current) {
@@ -861,7 +993,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   );
 
   return (
-    <div className="h-[100dvh] w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden">
+    <div
+      ref={shellRef}
+      className="fixed inset-x-0 top-0 h-[100dvh] w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden"
+    >
       {isForcedMobile && (
         <div className="hidden sm:flex items-center justify-between gap-4 px-5 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <BrandLogo size="sm" />
@@ -1416,7 +1551,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               {/* Messages Feed — ONLY this area scrolls */}
               <div
                 ref={feedRef}
-                className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain nr-scroll px-3.5 sm:px-6 py-4 space-y-4"
+                onScroll={handleFeedScroll}
+                className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain scroll-mb-2 nr-scroll px-3.5 sm:px-6 pt-4 pb-5 space-y-4"
               >
                 <div className="mx-auto max-w-md text-center rounded-xl bg-white/85 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 px-4 py-2 text-[11px] text-slate-600 dark:text-slate-400">
                   Messages are encrypted with AES-GCM 256-bit in storage. Flagged accounts may be
@@ -1440,68 +1576,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                           {group.label}
                         </span>
                       </div>
-                      {group.items.map((msg) => {
-                        const mine = msg.senderId === profile.uid;
-                        return (
-                          <div
-                            key={msg.id}
-                            className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
-                          >
-                            <div
-                              className={`max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2 shadow-xs ${
-                                mine
-                                  ? 'bg-emerald-600 text-white rounded-br-sm'
-                                  : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-bl-sm border border-slate-200/60 dark:border-slate-700/60'
-                              }`}
-                            >
-                              <p
-                                className={`text-[14px] leading-relaxed whitespace-pre-wrap break-words ${
-                                  !msg.decryptedOk ? 'italic opacity-85 flex items-center gap-1.5' : ''
-                                }`}
-                              >
-                                {!msg.decryptedOk && <Lock className="h-3.5 w-3.5 shrink-0" />}
-                                <span>{msg.plaintext}</span>
-                              </p>
-                              <div
-                                className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${
-                                  mine
-                                    ? 'text-emerald-100/90'
-                                    : 'text-slate-400 dark:text-slate-400'
-                                }`}
-                              >
-                                <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
-                                {mine &&
-                                  (msg.status === 'read' ? (
-                                    <span title="Read" className="inline-flex">
-                                      <CheckCheck
-                                        className="h-3.5 w-3.5 text-sky-300"
-                                        aria-label="Read"
-                                      />
-                                    </span>
-                                  ) : msg.status === 'delivered' ? (
-                                    <span title="Delivered" className="inline-flex">
-                                      <CheckCheck
-                                        className="h-3.5 w-3.5 text-slate-200"
-                                        aria-label="Delivered"
-                                      />
-                                    </span>
-                                  ) : (
-                                    <span title="Sent" className="inline-flex">
-                                      <Check
-                                        className="h-3.5 w-3.5 text-emerald-100/65"
-                                        aria-label="Sent"
-                                      />
-                                    </span>
-                                  ))}
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
+                      {group.items.map((msg) => (
+                        <MessageBubble
+                          key={msg.id}
+                          msg={msg}
+                          mine={msg.senderId === profile.uid}
+                        />
+                      ))}
                     </div>
                   ))
                 )}
-                <div ref={endRef} />
+                <div ref={endRef} className="h-1 scroll-mb-2" />
               </div>
 
               {/* Error Bar */}
@@ -1552,6 +1637,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         e.preventDefault();
                         handleSendMessage();
                       }
+                    }}
+                    onFocus={() => {
+                      window.setTimeout(() => {
+                        scrollToLatestMessage('auto');
+                      }, 120);
                     }}
                     placeholder="Message"
                     className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
