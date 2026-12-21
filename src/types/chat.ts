@@ -6,6 +6,7 @@ export type MessageStatus = 'sent' | 'delivered' | 'read';
 
 export type ReportReason = 'Spam' | 'Harassment' | 'Suspicious/Illegal' | 'Other';
 export type ReportStatus = 'open' | 'resolved';
+export type UserAccountStatus = 'active' | 'banned' | 'deleted';
 
 export interface ChatLockEntry {
   hash: string;
@@ -20,7 +21,7 @@ export interface UserProfile {
   email: string;
   nrNumber: string;
   isBlocked: boolean;
-  status?: string;
+  status?: UserAccountStatus;
   isDeleted?: boolean;
   deletedAt?: Timestamp | null;
   role: 'user' | 'admin';

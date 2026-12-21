@@ -153,7 +153,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
           throw new Error('Your account profile is still initializing. Please try again.');
         }
         const userData = userSnap.data();
-        if (userData.isDeleted) {
+        if (userData.isDeleted === true || userData.status === 'deleted') {
           throw new Error('account-deleted');
         }
         if (userData.isBlocked === true || userData.status === 'banned') {

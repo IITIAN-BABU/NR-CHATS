@@ -965,7 +965,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         // Verified Admin can also inspect /users/{peerUid} directly (private for normal users per rules)
         if (isAdmin && isValidAuthUid(expectedPeerUid)) {
           const userSnap = await getDoc(doc(db, 'users', expectedPeerUid));
-          if (!userSnap.exists() || userSnap.data()?.isDeleted === true) {
+          if (
+            !userSnap.exists() ||
+            userSnap.data()?.isDeleted === true ||
+            userSnap.data()?.status === 'deleted'
+          ) {
             setPeerStatusByChatId((prev) => ({
               ...prev,
               [resolvedChatId]: {
@@ -1197,8 +1201,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setSendError('Sign-in required. Please sign in again to send messages.');
       return;
     }
-    if (profile.isBlocked === true || profile.status === 'banned') {
-      setSendError('Your account has been banned by the administrator. You cannot send messages.');
+    if (
+      profile.isBlocked === true ||
+      profile.status === 'banned' ||
+      profile.status === 'deleted' ||
+      profile.isDeleted === true
+    ) {
+      setSendError('Your account has been banned or deleted by the administrator. You cannot send messages.');
       return;
     }
     if (activeThread.blockedByMe || activeThread.blockedByPeer) {

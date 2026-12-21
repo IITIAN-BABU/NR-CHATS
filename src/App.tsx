@@ -148,6 +148,7 @@ function AppInner() {
             email: (firebaseUser.email || '').trim().toLowerCase(),
             nrNumber: '',
             isBlocked: false,
+            status: 'active',
             isDeleted: false,
             role: 'user',
             createdAt: serverTimestamp(),
@@ -174,8 +175,8 @@ function AppInner() {
           const data = docSnap.data() as UserProfile;
           const isAdminAccount = isAdminEmail(data.email || firebaseUser.email);
 
-          // Immediate enforcement if Admin deleted/revoked this account
-          if (data.isDeleted && !isAdminAccount) {
+          // Immediate enforcement if Admin soft-deleted/revoked this account
+          if ((data.isDeleted === true || data.status === 'deleted') && !isAdminAccount) {
             setBlockedNotice(
               'This account has been deleted and access has been revoked by the administrator.'
             );

@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getCountFromServer,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -31,11 +32,13 @@ import {
   MailCheck,
   MessageSquare,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
   Unlink,
   Users,
+  UserX,
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
@@ -57,6 +60,7 @@ import type {
   ChatThread,
   EncryptedMessage,
   ThemeMode,
+  UserAccountStatus,
   UserProfile,
 } from '../types/chat';
 import { BrandLogo } from './BrandLogo';
@@ -72,8 +76,14 @@ interface AdminDashboardProps {
   onSignOut: () => void;
 }
 
-type StatusFilter = 'all' | 'active' | 'banned' | 'deleted';
+type StatusFilter = 'all' | 'active' | 'banned_deleted';
 type AdminTab = 'users' | 'moderation';
+
+function getUserAccountStatus(u: UserProfile): UserAccountStatus {
+  if (u.status === 'deleted' || u.isDeleted === true) return 'deleted';
+  if (u.status === 'banned' || u.isBlocked === true) return 'banned';
+  return 'active';
+}
 
 interface AuditMessageView extends EncryptedMessage {
   plaintext: string;
@@ -82,6 +92,7 @@ interface AuditMessageView extends EncryptedMessage {
 
 interface NoticeState {
   text: string;
+  note?: string;
   tone: 'success' | 'error';
 }
 
@@ -106,7 +117,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
-    type: 'block' | 'unblock' | 'release' | 'delete';
+    type: 'block' | 'soft-delete' | 'restore' | 'release' | 'delete';
     user: UserProfile;
   } | null>(null);
   const [clearRelatedOnDelete, setClearRelatedOnDelete] = useState(true);
@@ -316,20 +327,75 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
   }, [loadChatsCount]);
 
-  const handleToggleBlock = async (target: UserProfile, nextBlocked: boolean) => {
+  const handleSetUserLifecycle = async (
+    target: UserProfile,
+    nextStatus: UserAccountStatus
+  ) => {
+    if (target.uid === currentUser.uid || isAdminEmail(target.email)) {
+      setNotice({ text: 'The primary Admin account cannot be restricted or deleted.', tone: 'error' });
+      setConfirmAction(null);
+      return;
+    }
+
     setBusyId(target.uid);
     setConfirmAction(null);
     setNotice(null);
+
+    const nextBlocked = nextStatus !== 'active';
+    const nextDeleted = nextStatus === 'deleted';
+    const basePayload = {
+      isBlocked: nextBlocked,
+      isDeleted: nextDeleted,
+      deletedAt: nextDeleted ? serverTimestamp() : null,
+      updatedAt: serverTimestamp(),
+    };
+
     try {
-      await updateDoc(doc(db, 'users', target.uid), {
-        isBlocked: nextBlocked,
-        updatedAt: serverTimestamp(),
-      });
+      let wroteStatusField = true;
+      try {
+        await updateDoc(doc(db, 'users', target.uid), {
+          ...basePayload,
+          status: nextStatus,
+        });
+      } catch (primaryErr) {
+        const code = String((primaryErr as { code?: string })?.code ?? '');
+        if (code === 'permission-denied') {
+          console.warn(
+            '[NR CHATS] Update with status field rejected; retrying with isBlocked/isDeleted fields:',
+            primaryErr
+          );
+          await updateDoc(doc(db, 'users', target.uid), basePayload);
+          wroteStatusField = false;
+        } else {
+          throw primaryErr;
+        }
+      }
+
       setUsers((prev) =>
-        prev.map((u) => (u.uid === target.uid ? { ...u, isBlocked: nextBlocked } : u))
+        prev.map((u) =>
+          u.uid === target.uid
+            ? {
+                ...u,
+                status: nextStatus,
+                isBlocked: nextBlocked,
+                isDeleted: nextDeleted,
+              }
+            : u
+        )
       );
+
+      const label =
+        nextStatus === 'banned'
+          ? `${target.displayName} has been banned and signed out immediately.`
+          : nextStatus === 'deleted'
+          ? `${target.displayName} has been soft deleted. You can restore them anytime or delete permanently.`
+          : `${target.displayName} has been restored and can chat again immediately.`;
+
       setNotice({
-        text: `${target.displayName} has been ${nextBlocked ? 'banned' : 'unbanned'}.`,
+        text: label,
+        note: wroteStatusField
+          ? undefined
+          : 'Re-publish firestore.rules in Firebase Console to also persist the status field.',
         tone: 'success',
       });
     } catch (err) {
@@ -413,16 +479,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setNotice(null);
     try {
       const previousNumber = target.nrNumber;
+      let deletedNumberDoc = false;
       const batch = writeBatch(db);
       batch.delete(doc(db, 'users', target.uid));
+
+      // Only delete numbers/{nrNumber} if it still exists and belongs to this UID
       if (previousNumber) {
-        batch.delete(doc(db, 'numbers', previousNumber));
+        try {
+          const numRef = doc(db, 'numbers', previousNumber);
+          const numSnap = await getDoc(numRef);
+          if (numSnap.exists() && numSnap.data()?.ownerUid === target.uid) {
+            batch.delete(numRef);
+            deletedNumberDoc = true;
+          }
+        } catch (numCheckErr) {
+          console.warn(
+            '[NR CHATS] Could not verify Virtual ID ownership before permanent delete:',
+            numCheckErr
+          );
+        }
       }
+
       await batch.commit();
 
       // Immediately remove from React state before/alongside the live onSnapshot update
       setUsers((prev) => prev.filter((u) => u.uid !== target.uid));
-      if (previousNumber) {
+      if (deletedNumberDoc) {
         setClaimedNumbersCount((c) => Math.max(0, c - 1));
       }
       if (manageIdUser?.uid === target.uid) {
@@ -446,9 +528,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       setNotice({
-        text: `Deleted ${target.displayName}'s ID${
-          previousNumber ? ` (removed Virtual ID ${formatNrNumber(previousNumber)})` : ''
+        text: `Permanently deleted ${target.displayName}'s profile${
+          deletedNumberDoc
+            ? ` and reclaimed Virtual ID ${formatNrNumber(previousNumber)}`
+            : ''
         }${clearedText}. Immutable chat messages remain untouched.`,
+        note: 'To also remove the email/password login itself, delete it in Firebase Console → Authentication → Users.',
         tone: 'success',
       });
     } catch (err) {
@@ -510,10 +595,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const openManageIdModal = (user: UserProfile) => {
+    const isDel = getUserAccountStatus(user) === 'deleted';
     setManageIdUser(user);
     setManageIdInput(user.nrNumber || '');
-    setManageIdMode(user.isDeleted ? 'reserve' : 'reassign');
-    setManageIdTargetUid(user.isDeleted ? '' : user.uid);
+    setManageIdMode(isDel ? 'reserve' : 'reassign');
+    setManageIdTargetUid(isDel ? '' : user.uid);
     setManageIdError(null);
   };
 
@@ -527,7 +613,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     if (manageIdMode === 'reassign') {
       const targetUser = users.find((u) => u.uid === manageIdTargetUid);
-      if (!targetUser || targetUser.isDeleted) {
+      if (!targetUser || getUserAccountStatus(targetUser) === 'deleted') {
         setManageIdError('Please select an active, non-deleted account to receive this ID.');
         return;
       }
@@ -571,7 +657,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           throw new Error('Target user profile no longer exists.');
         }
         const targetData = targetUserSnap.data() as UserProfile;
-        if (targetData.isDeleted) {
+        if (getUserAccountStatus(targetData) === 'deleted') {
           throw new Error('Cannot assign a Virtual ID to a deleted account.');
         }
 
@@ -748,9 +834,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const filteredUsers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return users.filter((u) => {
-      if (statusFilter === 'active' && (u.isBlocked || u.isDeleted)) return false;
-      if (statusFilter === 'banned' && (!u.isBlocked || u.isDeleted)) return false;
-      if (statusFilter === 'deleted' && !u.isDeleted) return false;
+      const st = getUserAccountStatus(u);
+      if (statusFilter === 'active' && st !== 'active') return false;
+      if (statusFilter === 'banned_deleted' && st === 'active') return false;
       if (!q) return true;
       return (
         u.displayName.toLowerCase().includes(q) ||
@@ -761,7 +847,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [users, searchTerm, statusFilter]);
 
   const assignableUsers = useMemo(
-    () => users.filter((u) => !u.isDeleted && !u.isBlocked),
+    () => users.filter((u) => getUserAccountStatus(u) === 'active'),
     [users]
   );
 
@@ -791,9 +877,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [visibleReports, reportFilter]);
 
   const openReportsCount = visibleReports.filter((r) => r.status === 'open').length;
-  const activeCount = users.filter((u) => !u.isBlocked && !u.isDeleted).length;
-  const bannedCount = users.filter((u) => u.isBlocked && !u.isDeleted).length;
-  const deletedCount = users.filter((u) => u.isDeleted).length;
+  const activeCount = users.filter((u) => getUserAccountStatus(u) === 'active').length;
+  const bannedCount = users.filter((u) => getUserAccountStatus(u) === 'banned').length;
+  const deletedCount = users.filter((u) => getUserAccountStatus(u) === 'deleted').length;
+  const bannedOrDeletedCount = bannedCount + deletedCount;
 
   return (
     <div className="min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
@@ -899,25 +986,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {notice && (
               <div
                 role={notice.tone === 'error' ? 'alert' : 'status'}
-                className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+                className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
                   notice.tone === 'error'
                     ? 'border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
                     : 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
                 }`}
               >
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-start gap-2 min-w-0">
                   {notice.tone === 'error' ? (
-                    <AlertCircle className="h-4 w-4 shrink-0" />
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
                   ) : (
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
                   )}
-                  <span>{notice.text}</span>
+                  <div className="min-w-0 space-y-1">
+                    <p>{notice.text}</p>
+                    {notice.note && (
+                      <p className="text-xs opacity-90">{notice.note}</p>
+                    )}
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setNotice(null)}
                   aria-label="Dismiss notice"
-                  className="text-current/70 hover:text-current shrink-0"
+                  className="text-current/70 hover:text-current shrink-0 mt-0.5"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -1009,18 +1101,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 self-start md:self-auto">
-                    {(['all', 'active', 'banned', 'deleted'] as StatusFilter[]).map((f) => (
+                    {(
+                      [
+                        { id: 'all', label: `All (${users.length})` },
+                        { id: 'active', label: `Active (${activeCount})` },
+                        { id: 'banned_deleted', label: `Banned / Deleted (${bannedOrDeletedCount})` },
+                      ] as { id: StatusFilter; label: string }[]
+                    ).map((chip) => (
                       <button
-                        key={f}
+                        key={chip.id}
                         type="button"
-                        onClick={() => setStatusFilter(f)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
-                          statusFilter === f
+                        onClick={() => setStatusFilter(chip.id)}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                          statusFilter === chip.id
                             ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
                             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                         }`}
                       >
-                        {f}
+                        {chip.label}
                       </button>
                     ))}
                   </div>
@@ -1061,6 +1159,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           const isSelf =
                             user.uid === currentUser.uid || isAdminEmail(user.email);
                           const isBusy = busyId === user.uid;
+                          const accountStatus = getUserAccountStatus(user);
                           return (
                             <tr
                               key={user.uid}
@@ -1087,12 +1186,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 {user.nrNumber ? formatNrNumber(user.nrNumber) : 'Unclaimed'}
                               </td>
                               <td className="px-5 py-3.5 whitespace-nowrap">
-                                {user.isDeleted ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                    Deleted
+                                {accountStatus === 'deleted' ? (
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                    <UserX className="h-3.5 w-3.5" />
+                                    Soft Deleted
                                   </span>
-                                ) : user.isBlocked ? (
+                                ) : accountStatus === 'banned' ? (
                                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400">
                                     <Ban className="h-3.5 w-3.5" />
                                     Banned
@@ -1152,39 +1251,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         <span>Audit</span>
                                       </button>
 
-                                      {!user.isDeleted && (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() =>
-                                            setConfirmAction({
-                                              type: user.isBlocked ? 'unblock' : 'block',
-                                              user,
-                                            })
-                                          }
-                                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                                            user.isBlocked
-                                              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                              : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950'
-                                          }`}
-                                        >
-                                          <ShieldCheck className="h-3 w-3" />
-                                          <span>{user.isBlocked ? 'Unban' : 'Ban'}</span>
-                                        </button>
+                                      {accountStatus === 'active' ? (
+                                        <>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() =>
+                                              setConfirmAction({ type: 'block', user })
+                                            }
+                                            className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950 disabled:opacity-50 transition-colors"
+                                          >
+                                            <ShieldCheck className="h-3 w-3" />
+                                            <span>Ban</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() =>
+                                              setConfirmAction({ type: 'soft-delete', user })
+                                            }
+                                            title="Soft delete account (can be restored later)"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-50 transition-colors"
+                                          >
+                                            <UserX className="h-3 w-3" />
+                                            <span>Soft Delete</span>
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() =>
+                                              setConfirmAction({ type: 'restore', user })
+                                            }
+                                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                                          >
+                                            <RotateCcw className="h-3 w-3" />
+                                            <span>Restore / Re-activate</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => {
+                                              setClearRelatedOnDelete(true);
+                                              setConfirmAction({ type: 'delete', user });
+                                            }}
+                                            title="Permanently delete users/{uid} and reclaim Virtual ID"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 transition-colors"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                            <span>Delete Permanently</span>
+                                          </button>
+                                        </>
                                       )}
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() => {
-                                          setClearRelatedOnDelete(true);
-                                          setConfirmAction({ type: 'delete', user });
-                                        }}
-                                        title="Delete users/{uid} and Virtual ID from Admin list"
-                                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 transition-colors"
-                                      >
-                                        <Trash2 className="h-3 w-3" />
-                                        <span>Delete</span>
-                                      </button>
                                     </>
                                   ) : (
                                     <span className="text-xs text-slate-400 px-2">Admin</span>
@@ -1286,8 +1406,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         ) : (
                           filteredReports.map((report) => {
                             const targetUser = users.find((u) => u.uid === report.reportedUid);
-                            const alreadyBlocked = Boolean(targetUser?.isBlocked);
-                            const alreadyDeleted = Boolean(targetUser?.isDeleted);
+                            const targetStatus = targetUser
+                              ? getUserAccountStatus(targetUser)
+                              : null;
                             const isBusy = busyId === report.id || busyId === report.reportedUid;
                             return (
                               <tr
@@ -1383,27 +1504,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       <Trash2 className="h-3 w-3" />
                                       <span>Dismiss</span>
                                     </button>
-                                    {targetUser &&
-                                      !isAdminEmail(targetUser.email) &&
-                                      !alreadyDeleted && (
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() =>
-                                            setConfirmAction({
-                                              type: alreadyBlocked ? 'unblock' : 'block',
-                                              user: targetUser,
-                                            })
-                                          }
-                                          className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
-                                            alreadyBlocked
-                                              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                              : 'bg-rose-600 text-white hover:bg-rose-700'
-                                          }`}
-                                        >
-                                          {alreadyBlocked ? 'Unban' : 'Ban User'}
-                                        </button>
-                                      )}
+                                    {targetUser && !isAdminEmail(targetUser.email) && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          setConfirmAction({
+                                            type:
+                                              targetStatus === 'active' ? 'block' : 'restore',
+                                            user: targetUser,
+                                          })
+                                        }
+                                        className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                                          targetStatus === 'active'
+                                            ? 'bg-rose-600 text-white hover:bg-rose-700'
+                                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                        }`}
+                                      >
+                                        {targetStatus === 'active' ? 'Ban User' : 'Restore'}
+                                      </button>
+                                    )}
                                   </div>
                                 </td>
                               </tr>
@@ -1439,10 +1559,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {confirmAction.type === 'release'
                   ? 'Reclaim NR Virtual ID?'
                   : confirmAction.type === 'delete'
-                  ? 'Delete profile & revoke access?'
+                  ? 'Delete account permanently?'
+                  : confirmAction.type === 'soft-delete'
+                  ? 'Soft delete this user?'
                   : confirmAction.type === 'block'
                   ? 'Ban this user?'
-                  : 'Unban this user?'}
+                  : 'Restore / Re-activate user?'}
               </h2>
             </div>
             <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
@@ -1451,28 +1573,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     confirmAction.user.nrNumber
                   )} from ${confirmAction.user.displayName} and clears their assigned ID so you can reassign or lock it.`
                 : confirmAction.type === 'delete'
-                ? `This deletes ${confirmAction.user.displayName}'s profile (${confirmAction.user.email})${
+                ? `This permanently deletes ${confirmAction.user.displayName}'s profile (${confirmAction.user.email})${
                     confirmAction.user.nrNumber
-                      ? ` and Virtual ID ${formatNrNumber(confirmAction.user.nrNumber)}`
+                      ? ` and reclaims Virtual ID ${formatNrNumber(confirmAction.user.nrNumber)} if it still belongs to this account`
                       : ''
-                  } from Firestore and removes it immediately from the Admin list. Immutable chat messages are never modified.`
+                  }. Immutable chat messages are never deleted or modified.`
+                : confirmAction.type === 'soft-delete'
+                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be marked deleted (status: 'deleted', isBlocked: true) and signed out immediately. You can restore them later or delete permanently.`
                 : confirmAction.type === 'block'
-                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be signed out immediately and blocked from reading or sending messages until unbanned.`
-                : `${confirmAction.user.displayName} will be able to sign in and send messages again.`}
+                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be banned (status: 'banned', isBlocked: true), signed out immediately, and blocked from reading or sending messages.`
+                : `${confirmAction.user.displayName} (${confirmAction.user.email}) will be restored to active status (status: 'active', isBlocked: false) and allowed to chat again immediately.`}
             </p>
             {confirmAction.type === 'delete' && (
-              <label className="mt-4 flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={clearRelatedOnDelete}
-                  onChange={(e) => setClearRelatedOnDelete(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                />
-                <span>
-                  Also clear/dismiss related report &amp; audit entries in the Admin view (chat
-                  messages stay intact).
-                </span>
-              </label>
+              <div className="mt-4 space-y-2.5">
+                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={clearRelatedOnDelete}
+                    onChange={(e) => setClearRelatedOnDelete(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>
+                    Also clear/dismiss related report &amp; audit entries in the Admin view (chat
+                    messages stay intact).
+                  </span>
+                </label>
+                <p className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
+                  Note: If the email/password login itself needs to be removed, delete it from{' '}
+                  <strong>Firebase Console → Authentication → Users</strong>.
+                </p>
+              </div>
             )}
             <div className="mt-6 flex items-center justify-end gap-2.5">
               <button
@@ -1489,23 +1619,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     handleReclaimNumber(confirmAction.user);
                   } else if (confirmAction.type === 'delete') {
                     handleDeleteUser(confirmAction.user, clearRelatedOnDelete);
+                  } else if (confirmAction.type === 'soft-delete') {
+                    handleSetUserLifecycle(confirmAction.user, 'deleted');
+                  } else if (confirmAction.type === 'block') {
+                    handleSetUserLifecycle(confirmAction.user, 'banned');
                   } else {
-                    handleToggleBlock(confirmAction.user, confirmAction.type === 'block');
+                    handleSetUserLifecycle(confirmAction.user, 'active');
                   }
                 }}
                 className={`rounded-lg px-4 py-2 text-xs font-semibold text-white transition-colors ${
-                  confirmAction.type === 'unblock'
+                  confirmAction.type === 'restore'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : confirmAction.type === 'soft-delete'
+                    ? 'bg-amber-600 hover:bg-amber-700'
                     : 'bg-rose-600 hover:bg-rose-700'
                 }`}
               >
                 {confirmAction.type === 'release'
                   ? 'Reclaim ID'
                   : confirmAction.type === 'delete'
-                  ? 'Delete User ID'
+                  ? 'Delete Permanently'
+                  : confirmAction.type === 'soft-delete'
+                  ? 'Soft Delete User'
                   : confirmAction.type === 'block'
                   ? 'Ban User'
-                  : 'Unban User'}
+                  : 'Restore / Re-activate'}
               </button>
             </div>
           </div>

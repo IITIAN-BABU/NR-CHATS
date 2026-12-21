@@ -57,7 +57,7 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false
         && (!('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
-            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'banned')
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active')
         && (!('isDeleted' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
             || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isDeleted == false);
     }
@@ -90,7 +90,7 @@ service cloud.firestore {
         && data.nrNumber.size() <= 10
         && data.nrNumber.matches('^([0-9]{10})?$')
         && data.isBlocked is bool
-        && (!('status' in data) || data.status is string)
+        && (!('status' in data) || (data.status is string && data.status in ['active', 'banned', 'deleted']))
         && (!('isDeleted' in data) || data.isDeleted is bool)
         && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
         && data.role is string
@@ -273,6 +273,7 @@ service cloud.firestore {
         && isValidUserProfile(incoming(), uid)
         && incoming().email == request.auth.token.email
         && incoming().isBlocked == false
+        && (!('status' in incoming()) || incoming().status == 'active')
         && (!('isDeleted' in incoming()) || incoming().isDeleted == false)
         && incoming().role == 'user'
         && incoming().nrNumber == ''
@@ -287,10 +288,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Verified Admin can ban/unban, mark deleted, reclaim/reassign Virtual ID
+          // Action 1: Verified Admin can ban/unban, soft-delete/restore, reclaim/reassign Virtual ID
           (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'isBlocked', 'isDeleted', 'deletedAt', 'nrNumber', 'updatedAt'
+              'isBlocked', 'status', 'isDeleted', 'deletedAt', 'nrNumber', 'updatedAt'
             ]))
           // Action 2: Active Owner can update displayName, blockedUsers, or lockedChats (never nrNumber/isBlocked/role/isDeleted)
           || (isOwner(uid)
