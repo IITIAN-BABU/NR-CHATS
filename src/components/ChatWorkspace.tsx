@@ -19,6 +19,8 @@ import {
 import {
   ArrowLeft,
   Ban,
+  Bell,
+  BellOff,
   Check,
   CheckCheck,
   Copy,
@@ -49,6 +51,17 @@ import {
   getAvatarTone,
   getInitials,
 } from '../lib/formatters';
+import {
+  BASE_DOCUMENT_TITLE,
+  getNotificationPermission,
+  playNotificationSound,
+  readLocalMutedChats,
+  readLocalNotificationEnabled,
+  requestBrowserNotificationPermission,
+  showBrowserNotification,
+  writeLocalMutedChats,
+  writeLocalNotificationEnabled,
+} from '../lib/notifications';
 import type {
   ChatLockEntry,
   ChatThread,
@@ -150,6 +163,120 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const lockedChatsMap = profile.lockedChats ?? {};
   const blockedUsersList = profile.blockedUsers ?? [];
 
+  // Notification preferences (persisted immediately in localStorage + safely synced to Firestore)
+  const [notificationEnabled, setNotificationEnabled] = useState<boolean>(() => {
+    if (typeof profile.notificationEnabled === 'boolean') return profile.notificationEnabled;
+    return readLocalNotificationEnabled(profile.uid);
+  });
+  const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
+  const [mutedChats, setMutedChats] = useState<Record<string, boolean>>(() => {
+    const local = readLocalMutedChats(profile.uid);
+    return profile.mutedChats ? { ...local, ...profile.mutedChats } : local;
+  });
+
+  // Sync from remote profile snapshot when fields are explicitly present
+  useEffect(() => {
+    if (typeof profile.notificationEnabled === 'boolean') {
+      setNotificationEnabled(profile.notificationEnabled);
+      writeLocalNotificationEnabled(profile.uid, profile.notificationEnabled);
+    }
+  }, [profile.uid, profile.notificationEnabled]);
+
+  useEffect(() => {
+    if (profile.mutedChats && typeof profile.mutedChats === 'object') {
+      setMutedChats(profile.mutedChats);
+      writeLocalMutedChats(profile.uid, profile.mutedChats);
+    }
+  }, [profile.uid, profile.mutedChats]);
+
+  // Refs so real-time chat snapshot sees fresh prefs without resubscribing Firestore listener
+  const notificationEnabledRef = useRef(notificationEnabled);
+  const mutedChatsRef = useRef(mutedChats);
+  const activeChatIdRef = useRef(activeChatId);
+  const hasLoadedChatsOnceRef = useRef(false);
+  const prevThreadTimestampsRef = useRef<Map<string, number>>(new Map());
+  notificationEnabledRef.current = notificationEnabled;
+  mutedChatsRef.current = mutedChats;
+  activeChatIdRef.current = activeChatId;
+
+  const handleToggleNotifications = useCallback(
+    async (nextEnabled: boolean) => {
+      setNotificationEnabled(nextEnabled);
+      writeLocalNotificationEnabled(profile.uid, nextEnabled);
+      setNotificationNotice(null);
+
+      if (nextEnabled) {
+        const perm = getNotificationPermission();
+        if (perm === 'unsupported') {
+          setNotificationNotice(
+            'This browser does not support desktop pop-up notifications. In-app sound and tab badges remain enabled.'
+          );
+        } else if (perm !== 'granted') {
+          const result = await requestBrowserNotificationPermission();
+          if (result === 'denied') {
+            setNotificationNotice(
+              'Notifications are blocked by your browser. Click the site info/lock icon in your address bar, set Notifications to Allow, and refresh the page.'
+            );
+          }
+        }
+      }
+
+      // Sync to users/{uid}.notificationEnabled without breaking older published rules
+      try {
+        await updateDoc(doc(db, 'users', profile.uid), {
+          notificationEnabled: nextEnabled,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.warn('Notification preference saved locally (Firestore sync skipped):', err);
+      }
+    },
+    [profile.uid]
+  );
+
+  const handleToggleMuteChat = useCallback(
+    async (thread: DecryptedChatThread) => {
+      setShowHeaderMenu(false);
+      setRowMenuChatId(null);
+      const nextMuted = !mutedChatsRef.current[thread.chatId];
+      const nextMap: Record<string, boolean> = { ...mutedChatsRef.current };
+      if (nextMuted) {
+        nextMap[thread.chatId] = true;
+      } else {
+        delete nextMap[thread.chatId];
+      }
+
+      setMutedChats(nextMap);
+      writeLocalMutedChats(profile.uid, nextMap);
+
+      try {
+        await updateDoc(doc(db, 'users', profile.uid), {
+          mutedChats: nextMap,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.warn('Mute preference saved locally (Firestore sync skipped):', err);
+      }
+    },
+    [profile.uid]
+  );
+
+  // Sync document.title unread counter when global notifications are ON
+  useEffect(() => {
+    if (!notificationEnabled) {
+      document.title = BASE_DOCUMENT_TITLE;
+      return;
+    }
+    const totalUnread = threads.reduce((sum, t) => sum + (t.unreadCount || 0), 0);
+    document.title = totalUnread > 0 ? `(${totalUnread}) ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE;
+  }, [notificationEnabled, threads]);
+
+  useEffect(() => {
+    return () => {
+      document.title = BASE_DOCUMENT_TITLE;
+    };
+  }, []);
+
   const showToast = useCallback((text: string) => {
     setToast(text);
     window.setTimeout(() => {
@@ -231,6 +358,44 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         });
         setThreads(decryptedList);
         setThreadsLoading(false);
+
+        // Trigger sound & browser/PWA pop-up only for new incoming unmuted messages after initial load
+        if (hasLoadedChatsOnceRef.current && notificationEnabledRef.current) {
+          for (const thread of decryptedList) {
+            const currentTs = thread.lastMessageAt?.toMillis() ?? 0;
+            const prevTs = prevThreadTimestampsRef.current.get(thread.chatId) ?? 0;
+            const isNewIncoming =
+              currentTs > prevTs &&
+              Boolean(thread.lastMessageSenderId) &&
+              thread.lastMessageSenderId !== uid;
+            const isMuted = Boolean(mutedChatsRef.current[thread.chatId]);
+            const viewingSameThread =
+              activeChatIdRef.current === thread.chatId && document.visibilityState === 'visible';
+
+            if (isNewIncoming && !isMuted && !viewingSameThread) {
+              playNotificationSound();
+              const alertBody = thread.isLocked
+                ? 'New locked message'
+                : thread.lastMessageOk
+                ? thread.lastMessagePreview
+                : 'New encrypted message';
+              showBrowserNotification(thread.peerName, alertBody, thread.chatId, () => {
+                if (thread.isLocked) {
+                  setLockModalState({ mode: 'unlock', thread, openAfterUnlock: true });
+                } else {
+                  setActiveChatId(thread.chatId);
+                }
+              });
+            }
+          }
+        }
+
+        const nextTimestamps = new Map<string, number>();
+        for (const thread of decryptedList) {
+          nextTimestamps.set(thread.chatId, thread.lastMessageAt?.toMillis() ?? 0);
+        }
+        prevThreadTimestampsRef.current = nextTimestamps;
+        hasLoadedChatsOnceRef.current = true;
       },
       (error) => {
         setThreadsLoading(false);
@@ -882,6 +1047,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="text-sm font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
                             <span className="truncate">{thread.peerName}</span>
+                            {mutedChats[thread.chatId] && (
+                              <BellOff
+                                className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
+                                aria-label="Muted chat"
+                              />
+                            )}
                             {thread.isLocked && (
                               <Lock
                                 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
@@ -939,6 +1110,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         onClick={(e) => e.stopPropagation()}
                         className="absolute right-3 top-12 z-30 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-xs font-medium"
                       >
+                        <button
+                          type="button"
+                          onClick={() => handleToggleMuteChat(thread)}
+                          className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          {mutedChats[thread.chatId] ? (
+                            <Bell className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <BellOff className="h-3.5 w-3.5 text-slate-500" />
+                          )}
+                          <span>
+                            {mutedChats[thread.chatId] ? 'Unmute Chat' : 'Mute Chat'}
+                          </span>
+                        </button>
                         {!thread.isLocked ? (
                           <button
                             type="button"
@@ -1084,6 +1269,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
                       <span className="truncate">{activeThread.peerName}</span>
+                      {mutedChats[activeThread.chatId] && (
+                        <BellOff
+                          className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
+                          aria-label="Muted chat"
+                        />
+                      )}
                       {activeThread.isLocked && (
                         <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                       )}
@@ -1107,6 +1298,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
                   {showHeaderMenu && (
                     <div className="absolute right-0 top-11 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1.5 text-xs font-medium">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleMuteChat(activeThread)}
+                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        {mutedChats[activeThread.chatId] ? (
+                          <Bell className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <BellOff className="h-4 w-4 text-slate-500" />
+                        )}
+                        <span>
+                          {mutedChats[activeThread.chatId] ? 'Unmute Chat' : 'Mute Chat'}
+                        </span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => {
@@ -1393,6 +1599,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         theme={theme}
         viewportMode={viewportMode}
         isAdmin={isAdmin}
+        notificationEnabled={notificationEnabled}
+        notificationNotice={notificationNotice}
+        onToggleNotifications={handleToggleNotifications}
         onClose={() => setShowSettings(false)}
         onToggleTheme={onToggleTheme}
         onChangeViewport={onChangeViewport}

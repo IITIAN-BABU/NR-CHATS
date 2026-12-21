@@ -25,6 +25,8 @@ export interface UserProfile {
   role: 'user' | 'admin';
   blockedUsers?: string[];
   lockedChats?: Record<string, ChatLockEntry>;
+  notificationEnabled?: boolean;
+  mutedChats?: Record<string, boolean>;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

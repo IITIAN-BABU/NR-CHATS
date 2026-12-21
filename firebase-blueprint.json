@@ -15,6 +15,8 @@
         "role": { "type": "string", "enum": ["user", "admin"] },
         "blockedUsers": { "type": "array" },
         "lockedChats": { "type": "object" },
+        "notificationEnabled": { "type": "boolean" },
+        "mutedChats": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

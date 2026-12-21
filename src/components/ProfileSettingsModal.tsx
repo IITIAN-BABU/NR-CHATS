@@ -11,6 +11,8 @@ import {
 import {
   ArrowLeft,
   Ban,
+  Bell,
+  BellOff,
   Check,
   ChevronRight,
   Copy,
@@ -27,6 +29,7 @@ import { getCanonicalChatId } from '../lib/crypto';
 import { auth, db } from '../lib/firebaseConfig';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatNrNumber, getAvatarTone, getInitials } from '../lib/formatters';
+import { getNotificationPermission } from '../lib/notifications';
 import type {
   DecryptedChatThread,
   ThemeMode,
@@ -45,6 +48,9 @@ interface ProfileSettingsModalProps {
   theme: ThemeMode;
   viewportMode: ViewportMode;
   isAdmin: boolean;
+  notificationEnabled: boolean;
+  notificationNotice?: string | null;
+  onToggleNotifications: (nextEnabled: boolean) => Promise<void> | void;
   onClose: () => void;
   onToggleTheme: () => void;
   onChangeViewport: (mode: ViewportMode) => void;
@@ -61,6 +67,9 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   theme,
   viewportMode,
   isAdmin,
+  notificationEnabled,
+  notificationNotice,
+  onToggleNotifications,
   onClose,
   onToggleTheme,
   onChangeViewport,
@@ -436,8 +445,56 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 </p>
               )}
 
-              {/* Appearance & Viewport */}
+              {/* Appearance, Notifications & Viewport */}
               <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {notificationEnabled ? (
+                        <Bell className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      ) : (
+                        <BellOff className="h-4 w-4 text-slate-400 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          Notifications
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {notificationEnabled
+                            ? 'Sound, pop-ups & unread tab counter on'
+                            : 'Alerts, sound & tab badge paused'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={notificationEnabled}
+                      aria-label="Toggle notifications"
+                      onClick={() => onToggleNotifications(!notificationEnabled)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-500/40 ${
+                        notificationEnabled
+                          ? 'bg-emerald-600'
+                          : 'bg-slate-300 dark:bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          notificationEnabled ? 'translate-x-5.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {(notificationNotice ||
+                    (notificationEnabled && getNotificationPermission() === 'denied')) && (
+                    <p className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
+                      {notificationNotice ||
+                        'Browser notifications are blocked. Open your browser site settings (lock/info icon in the address bar) and allow Notifications for NR CHATS.'}
+                    </p>
+                  )}
+                </div>
+
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">

@@ -72,7 +72,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'nrNumber',
           'isBlocked', 'isDeleted', 'deletedAt', 'role',
-          'blockedUsers', 'lockedChats', 'createdAt', 'updatedAt'
+          'blockedUsers', 'lockedChats', 'notificationEnabled', 'mutedChats',
+          'createdAt', 'updatedAt'
         ])
         && data.uid is string
         && data.uid == uid
@@ -94,6 +95,8 @@ service cloud.firestore {
         && data.role in ['user', 'admin']
         && (!('blockedUsers' in data) || (data.blockedUsers is list && data.blockedUsers.size() <= 500))
         && (!('lockedChats' in data) || (data.lockedChats is map && data.lockedChats.size() <= 200))
+        && (!('notificationEnabled' in data) || data.notificationEnabled is bool)
+        && (!('mutedChats' in data) || (data.mutedChats is map && data.mutedChats.size() <= 500))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -292,7 +295,8 @@ service cloud.firestore {
             && incoming().isBlocked == existing().isBlocked
             && incoming().nrNumber == existing().nrNumber
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'displayName', 'blockedUsers', 'lockedChats', 'updatedAt'
+              'displayName', 'blockedUsers', 'lockedChats',
+              'notificationEnabled', 'mutedChats', 'updatedAt'
             ]))
           // Action 3: Active Owner permanently claims a unique 10-Digit NR Virtual ID ONCE (cannot change/release after)
           || (isOwner(uid)
