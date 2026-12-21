@@ -183,7 +183,7 @@ service cloud.firestore {
           'ciphertext', 'iv', 'status', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'id', 'chatId', 'senderId', 'recipientId',
+          'id', 'chatId', 'senderId', 'recipientId', 'receiverId',
           'ciphertext', 'iv', 'status', 'createdAt', 'deliveredAt', 'readAt'
         ])
         && data.id is string
@@ -199,6 +199,7 @@ service cloud.firestore {
         && data.recipientId is string
         && data.recipientId.size() <= 128
         && data.recipientId.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('receiverId' in data) || (data.receiverId is string && data.receiverId == data.recipientId))
         && data.senderId != data.recipientId
         && data.ciphertext is string
         && data.ciphertext.size() >= 1

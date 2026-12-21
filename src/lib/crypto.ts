@@ -29,11 +29,63 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-export function resolveChatId(uidA: string, uidB: string): string {
-  return [uidA, uidB].sort().join('_');
+export function getChatId(uid1: string, uid2: string): string {
+  return [uid1.trim(), uid2.trim()].sort().join('_');
 }
 
-export const getCanonicalChatId = resolveChatId;
+export const resolveChatId = getChatId;
+export const getCanonicalChatId = getChatId;
+
+export function isValidAuthUid(candidate: unknown): candidate is string {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  // Never confuse a 10-digit NR Virtual ID with a real Firebase Auth UID
+  if (/^\d{10}$/.test(trimmed)) return false;
+  return /^[a-zA-Z0-9_-]+$/.test(trimmed);
+}
+
+/**
+ * Resolves the other participant's real Firebase Auth UID from a chat document,
+ * never returning the current user's own UID or a 10-digit NR Virtual ID.
+ */
+export function resolvePeerUid(
+  currentUid: string,
+  thread: {
+    chatId?: string;
+    participantIds?: unknown;
+    participants?: unknown;
+    participantNames?: Record<string, string>;
+    participantNumbers?: Record<string, string>;
+  },
+  fallbackDocId?: string
+): string | null {
+  const candidates: unknown[] = [];
+
+  if (Array.isArray(thread.participantIds)) {
+    candidates.push(...thread.participantIds);
+  }
+  if (Array.isArray(thread.participants)) {
+    candidates.push(...thread.participants);
+  }
+  if (thread.participantNames && typeof thread.participantNames === 'object') {
+    candidates.push(...Object.keys(thread.participantNames));
+  }
+  if (thread.participantNumbers && typeof thread.participantNumbers === 'object') {
+    candidates.push(...Object.keys(thread.participantNumbers));
+  }
+  const compositeId = thread.chatId || fallbackDocId || '';
+  if (compositeId.includes('_')) {
+    candidates.push(...compositeId.split('_'));
+  }
+
+  for (const raw of candidates) {
+    if (isValidAuthUid(raw) && raw !== currentUid) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
 
 export function getPassphraseStorageKey(chatId: string): string {
   return `nr_chats_passphrase_${chatId}`;

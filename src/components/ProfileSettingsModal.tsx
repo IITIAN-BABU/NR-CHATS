@@ -25,7 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
-import { resolveChatId } from '../lib/crypto';
+import { getChatId } from '../lib/crypto';
 import { auth, db } from '../lib/firebaseConfig';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatNrNumber, getAvatarTone, getInitials } from '../lib/formatters';
@@ -154,7 +154,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
         blockedUsers: arrayRemove(targetUid),
         updatedAt: serverTimestamp(),
       });
-      const chatId = resolveChatId(profile.uid, targetUid);
+      const chatId = getChatId(profile.uid, targetUid);
       const chatRef = doc(db, 'chats', chatId);
       const chatSnap = await getDoc(chatRef);
       if (chatSnap.exists()) {

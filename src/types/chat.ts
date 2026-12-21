@@ -60,6 +60,7 @@ export interface EncryptedMessage {
   chatId: string;
   senderId: string;
   recipientId: string;
+  receiverId?: string;
   ciphertext: string;
   iv: string;
   status: MessageStatus;

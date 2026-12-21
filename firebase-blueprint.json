@@ -77,6 +77,7 @@
         "chatId": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "recipientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "receiverId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ciphertext": { "type": "string", "minLength": 1, "maxLength": 8192 },
         "iv": { "type": "string", "minLength": 8, "maxLength": 64 },
         "status": { "type": "string", "enum": ["sent", "delivered", "read"] },
