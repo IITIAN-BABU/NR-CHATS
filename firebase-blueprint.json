@@ -2,81 +2,34 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Registered NR CHATS user account profile, private lock hashes, blocked UIDs, and access control state.",
+      "description": "Registered NR CHATS user account profile, private lock hashes, blocked UIDs, ban/delete state, and role.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "displayName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 160
-        },
-        "nrNumber": {
-          "type": "string",
-          "maxLength": 10,
-          "pattern": "^([0-9]{10})?$",
-          "description": "App-only 10-Digit NR Virtual ID (not a telecom/SIM mobile number)."
-        },
-        "isBlocked": {
-          "type": "boolean"
-        },
-        "role": {
-          "type": "string",
-          "enum": ["user", "admin"]
-        },
-        "blockedUsers": {
-          "type": "array",
-          "description": "Optional list of UIDs blocked by this user (max 500)."
-        },
-        "lockedChats": {
-          "type": "object",
-          "description": "Optional map of chatId to salted SHA-256 lock metadata (hash, salt, hintType, updatedAt)."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "nrNumber": { "type": "string", "maxLength": 10, "pattern": "^([0-9]{10})?$" },
+        "isBlocked": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "blockedUsers": { "type": "array" },
+        "lockedChats": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "email", "nrNumber", "isBlocked", "role", "createdAt", "updatedAt"]
     },
     "NumberClaim": {
       "title": "NumberClaim",
-      "description": "Uniqueness registry locking each app-only 10-Digit NR Virtual ID to a single UID.",
+      "description": "Permanent uniqueness registry locking each app-only 10-Digit NR Virtual ID to a single UID or Admin reservation.",
       "type": "object",
       "properties": {
-        "nrNumber": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^[0-9]{10}$"
-        },
-        "ownerUid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "displayName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "claimedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "nrNumber": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{10}$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "isReserved": { "type": "boolean" },
+        "claimedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["nrNumber", "ownerUid", "displayName", "claimedAt"]
     },
@@ -85,51 +38,18 @@
       "description": "Two-participant conversation metadata with encrypted preview ciphertext and optional user-to-user block flags.",
       "type": "object",
       "properties": {
-        "chatId": {
-          "type": "string",
-          "maxLength": 260,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "participantIds": {
-          "type": "array"
-        },
-        "participantNames": {
-          "type": "object"
-        },
-        "participantNumbers": {
-          "type": "object"
-        },
-        "lastMessageCiphertext": {
-          "type": "string",
-          "maxLength": 2048
-        },
-        "lastMessageIv": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "lastMessageSenderId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "lastMessageAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "unreadCounts": {
-          "type": "object"
-        },
-        "blockedBy": {
-          "type": "array",
-          "description": "Optional list (max 2) of participant UIDs who blocked this conversation."
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "chatId": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantIds": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "participantNumbers": { "type": "object" },
+        "lastMessageCiphertext": { "type": "string", "maxLength": 2048 },
+        "lastMessageIv": { "type": "string", "maxLength": 64 },
+        "lastMessageSenderId": { "type": "string", "maxLength": 128 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unreadCounts": { "type": "object" },
+        "blockedBy": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "chatId",
@@ -147,109 +67,38 @@
     },
     "EncryptedMessage": {
       "title": "EncryptedMessage",
-      "description": "End-to-end encrypted text message restricted strictly to the two chat participants.",
+      "description": "AES-GCM encrypted text message. Writable strictly by active participants; readable by participants and verified Admin for flagged-account moderation.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "chatId": {
-          "type": "string",
-          "maxLength": 260,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "senderId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "recipientId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ciphertext": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 8192
-        },
-        "iv": {
-          "type": "string",
-          "minLength": 8,
-          "maxLength": 64
-        },
-        "status": {
-          "type": "string",
-          "enum": ["sent", "delivered", "read"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "readAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chatId": { "type": "string", "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ciphertext": { "type": "string", "minLength": 1, "maxLength": 8192 },
+        "iv": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["sent", "delivered", "read"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "deliveredAt": { "type": "string", "format": "date-time" },
+        "readAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "chatId", "senderId", "recipientId", "ciphertext", "iv", "status", "createdAt"]
     },
     "AbuseReport": {
       "title": "AbuseReport",
-      "description": "Metadata-only abuse report reviewed in the Admin Panel. Never contains private message contents.",
+      "description": "Abuse report reviewed in the Admin Moderation / Reports tab.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "reporterUid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "reporterNrNumber": {
-          "type": "string",
-          "maxLength": 10,
-          "pattern": "^([0-9]{10})?$"
-        },
-        "reportedUid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "reportedNrNumber": {
-          "type": "string",
-          "maxLength": 10,
-          "pattern": "^([0-9]{10})?$"
-        },
-        "reportedName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "reason": {
-          "type": "string",
-          "enum": ["Spam", "Harassment", "Suspicious/Illegal", "Other"]
-        },
-        "note": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "status": {
-          "type": "string",
-          "enum": ["open", "resolved"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "resolvedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterNrNumber": { "type": "string", "maxLength": 10, "pattern": "^([0-9]{10})?$" },
+        "reportedUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reportedNrNumber": { "type": "string", "maxLength": 10, "pattern": "^([0-9]{10})?$" },
+        "reportedName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "reason": { "type": "string", "enum": ["Spam", "Harassment", "Suspicious/Illegal", "Other"] },
+        "note": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "id",
@@ -268,11 +117,11 @@
   "firestore": {
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private user account profiles, blockedUsers list, and salted lockedChats hashes."
+      "description": "User profiles, ban/delete state, blockedUsers, and salted lockedChats hashes."
     },
     "/numbers/{nrNumber}": {
       "schema": { "$ref": "#/entities/NumberClaim" },
-      "description": "Unique app-only 10-Digit NR Virtual ID claims."
+      "description": "Unique 10-Digit NR Virtual ID claims and Admin reservations."
     },
     "/chats/{chatId}": {
       "schema": { "$ref": "#/entities/ChatThread" },
@@ -280,11 +129,11 @@
     },
     "/chats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/EncryptedMessage" },
-      "description": "AES-GCM encrypted messages accessible strictly to the two participants."
+      "description": "AES-GCM encrypted messages accessible to active participants and verified Admin moderation audit."
     },
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/AbuseReport" },
-      "description": "Metadata-only abuse reports readable and resolvable strictly by Admin."
+      "description": "Abuse reports managed strictly by verified Admin."
     }
   }
 }

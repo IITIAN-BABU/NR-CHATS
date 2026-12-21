@@ -9,7 +9,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // Global Identity & Validation Helpers
+    // Global Identity & Anti-Takeover Helpers
     // ---------------------------------------------------------
     // Keep matching ADMIN_EMAIL in src/lib/firebaseConfig.ts
     function adminEmail() {
@@ -32,7 +32,7 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Verified-email Admin gate prevents email spoofing
+    // Strict verified-email Admin gate prevents email spoofing
     function isAdmin() {
       return isSignedIn()
         && request.auth.token.email == adminEmail()
@@ -52,10 +52,13 @@ service cloud.firestore {
         && num.matches('^[0-9]{10}$');
     }
 
-    function isNotBlocked() {
+    // Active (non-banned and non-deleted) account gate
+    function isActiveUser() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false;
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false
+        && (!('isDeleted' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isDeleted == false);
     }
 
     // ---------------------------------------------------------
@@ -68,8 +71,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'nrNumber',
-          'isBlocked', 'role', 'blockedUsers', 'lockedChats',
-          'createdAt', 'updatedAt'
+          'isBlocked', 'isDeleted', 'deletedAt', 'role',
+          'blockedUsers', 'lockedChats', 'createdAt', 'updatedAt'
         ])
         && data.uid is string
         && data.uid == uid
@@ -85,6 +88,8 @@ service cloud.firestore {
         && data.nrNumber.size() <= 10
         && data.nrNumber.matches('^([0-9]{10})?$')
         && data.isBlocked is bool
+        && (!('isDeleted' in data) || data.isDeleted is bool)
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
         && data.role is string
         && data.role in ['user', 'admin']
         && (!('blockedUsers' in data) || (data.blockedUsers is list && data.blockedUsers.size() <= 500))
@@ -95,7 +100,7 @@ service cloud.firestore {
 
     function isValidNumberClaim(data, nrNumber) {
       return data.keys().hasAll(['nrNumber', 'ownerUid', 'displayName', 'claimedAt'])
-        && data.keys().hasOnly(['nrNumber', 'ownerUid', 'displayName', 'claimedAt'])
+        && data.keys().hasOnly(['nrNumber', 'ownerUid', 'displayName', 'isReserved', 'claimedAt'])
         && data.nrNumber is string
         && data.nrNumber == nrNumber
         && isValidNrNumber(data.nrNumber)
@@ -106,6 +111,7 @@ service cloud.firestore {
         && data.displayName is string
         && data.displayName.size() >= 1
         && data.displayName.size() <= 60
+        && (!('isReserved' in data) || data.isReserved is bool)
         && data.claimedAt is timestamp;
     }
 
@@ -174,7 +180,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'chatId', 'senderId', 'recipientId',
-          'ciphertext', 'iv', 'status', 'createdAt', 'readAt'
+          'ciphertext', 'iv', 'status', 'createdAt', 'deliveredAt', 'readAt'
         ])
         && data.id is string
         && data.id == messageId
@@ -199,6 +205,7 @@ service cloud.firestore {
         && data.status is string
         && data.status in ['sent', 'delivered', 'read']
         && data.createdAt is timestamp
+        && (!('deliveredAt' in data) || data.deliveredAt is timestamp)
         && (!('readAt' in data) || data.readAt is timestamp);
     }
 
@@ -246,17 +253,20 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // /users/{uid} — Private Account Profiles, blockedUsers & lockedChats
+    // /users/{uid} — Private Profiles (anti-spoofing, ban/delete enforcement)
     // ---------------------------------------------------------
     match /users/{uid} {
+      // Owner can read own doc so banned/deleted status triggers instant client logout
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
 
+      // Anti-spoofing: email must match auth token, role forced to 'user', isBlocked=false, nrNumber=''
       allow create: if isValidId(uid)
         && isOwner(uid)
         && isValidUserProfile(incoming(), uid)
         && incoming().email == request.auth.token.email
         && incoming().isBlocked == false
+        && (!('isDeleted' in incoming()) || incoming().isDeleted == false)
         && incoming().role == 'user'
         && incoming().nrNumber == ''
         && incoming().createdAt == request.time
@@ -270,19 +280,24 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Verified Admin can block/unblock or release a Virtual ID
+          // Action 1: Verified Admin can ban/unban, mark deleted, reclaim/reassign Virtual ID
           (isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['isBlocked', 'nrNumber', 'updatedAt']))
-          // Action 2: Owner updates displayName, blockedUsers, or lockedChats (salted SHA-256 hashes only)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isBlocked', 'isDeleted', 'deletedAt', 'nrNumber', 'updatedAt'
+            ]))
+          // Action 2: Active Owner can update displayName, blockedUsers, or lockedChats (never nrNumber/isBlocked/role/isDeleted)
           || (isOwner(uid)
             && existing().isBlocked == false
+            && (!('isDeleted' in existing()) || existing().isDeleted == false)
             && incoming().isBlocked == existing().isBlocked
+            && incoming().nrNumber == existing().nrNumber
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'blockedUsers', 'lockedChats', 'updatedAt'
             ]))
-          // Action 3: Owner atomically claims a unique 10-Digit NR Virtual ID
+          // Action 3: Active Owner permanently claims a unique 10-Digit NR Virtual ID ONCE (cannot change/release after)
           || (isOwner(uid)
             && existing().isBlocked == false
+            && (!('isDeleted' in existing()) || existing().isDeleted == false)
             && existing().nrNumber == ''
             && isValidNrNumber(incoming().nrNumber)
             && incoming().diff(existing()).affectedKeys().hasOnly(['nrNumber', 'updatedAt'])
@@ -293,50 +308,63 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // /numbers/{nrNumber} — Unique 10-Digit NR Virtual ID Registry
+    // /numbers/{nrNumber} — Permanent Unique 10-Digit NR Virtual ID Registry
     // ---------------------------------------------------------
     match /numbers/{nrNumber} {
-      allow get: if isValidNrNumber(nrNumber) && isSignedIn() && (isAdmin() || isNotBlocked());
+      // Only active non-banned users (or Admin) can look up a specific Virtual ID
+      allow get: if isValidNrNumber(nrNumber) && isSignedIn() && (isAdmin() || isActiveUser());
       allow list: if isAdmin();
 
+      // Normal users can claim ONLY an unclaimed ID atomically (never overwrite, never reserve)
+      // Admin can create reserved or assigned Virtual ID entries directly
       allow create: if isValidNrNumber(nrNumber)
-        && isSignedIn()
-        && isNotBlocked()
         && isValidNumberClaim(incoming(), nrNumber)
-        && incoming().ownerUid == request.auth.uid
         && incoming().claimedAt == request.time
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.nrNumber == nrNumber;
+        && (
+          isAdmin()
+          || (
+            isActiveUser()
+            && incoming().ownerUid == request.auth.uid
+            && (!('isReserved' in incoming()) || incoming().isReserved == false)
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.nrNumber == nrNumber
+          )
+        );
 
       allow update: if isValidNrNumber(nrNumber)
         && isValidNumberClaim(incoming(), nrNumber)
         && incoming().nrNumber == existing().nrNumber
         && incoming().claimedAt == existing().claimedAt
         && (
+          // Admin can reassign ownerUid, displayName, or reserved flag
           (isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'ownerUid']))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'ownerUid', 'isReserved'
+            ]))
+          // Normal active owner can ONLY update their public displayName (never steal/reassign)
           || (isOwner(existing().ownerUid)
-            && isNotBlocked()
+            && isActiveUser()
+            && (!('isReserved' in existing()) || existing().isReserved == false)
             && incoming().ownerUid == existing().ownerUid
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']))
         );
 
+      // Only verified Admin can reclaim/release/delete a claimed Virtual ID
       allow delete: if isValidNrNumber(nrNumber) && isAdmin();
     }
 
     // ---------------------------------------------------------
-    // /chats/{chatId} — Encrypted Conversation Metadata + User Block Flags
+    // /chats/{chatId} — Conversation Metadata + User Block Flags
     // ---------------------------------------------------------
     match /chats/{chatId} {
       allow get: if isValidId(chatId)
         && isSignedIn()
-        && (isAdmin() || request.auth.uid in existing().participantIds);
+        && (isAdmin() || (isActiveUser() && request.auth.uid in existing().participantIds));
 
       allow list: if isAdmin()
-        || (isSignedIn() && request.auth.uid in resource.data.participantIds);
+        || (isActiveUser() && request.auth.uid in resource.data.participantIds);
 
       allow create: if isValidId(chatId)
-        && isSignedIn()
-        && isNotBlocked()
+        && isActiveUser()
         && isValidChatThread(incoming(), chatId)
         && request.auth.uid in incoming().participantIds
         && incoming().createdAt == request.time
@@ -344,8 +372,7 @@ service cloud.firestore {
         && incoming().lastMessageAt == request.time;
 
       allow update: if isValidId(chatId)
-        && isSignedIn()
-        && isNotBlocked()
+        && isActiveUser()
         && request.auth.uid in existing().participantIds
         && isValidChatThread(incoming(), chatId)
         && incoming().chatId == existing().chatId
@@ -363,20 +390,20 @@ service cloud.firestore {
 
       // ---------------------------------------------------------
       // /chats/{chatId}/messages/{messageId}
-      // Strictly participants ONLY (NOT Admin) & blocked if either user blocked the other
+      // Active participants read/write; verified Admin read-only for flagged-account moderation
       // ---------------------------------------------------------
       match /messages/{messageId} {
         allow get: if isValidId(chatId)
           && isValidId(messageId)
-          && isChatParticipant(chatId);
+          && (isAdmin() || (isActiveUser() && isChatParticipant(chatId)));
 
         allow list: if isValidId(chatId)
-          && isChatParticipant(chatId);
+          && (isAdmin() || (isActiveUser() && isChatParticipant(chatId)));
 
+        // Strict anti-spoofing: senderId must equal auth.uid; banned/deleted/blocked cannot send
         allow create: if isValidId(chatId)
           && isValidId(messageId)
-          && isSignedIn()
-          && isNotBlocked()
+          && isActiveUser()
           && isChatParticipant(chatId)
           && (!('blockedBy' in get(/databases/$(database)/documents/chats/$(chatId)).data)
               || get(/databases/$(database)/documents/chats/$(chatId)).data.blockedBy.size() == 0)
@@ -384,13 +411,14 @@ service cloud.firestore {
           && incoming().senderId == request.auth.uid
           && incoming().recipientId in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
           && incoming().status == 'sent'
+          && !('deliveredAt' in incoming())
           && !('readAt' in incoming())
           && incoming().createdAt == request.time;
 
+        // Only recipient can mark delivered/read (never alter ciphertext or senderId)
         allow update: if isValidId(chatId)
           && isValidId(messageId)
-          && isSignedIn()
-          && isNotBlocked()
+          && isActiveUser()
           && isChatParticipant(chatId)
           && isValidEncryptedMessage(incoming(), chatId, messageId)
           && request.auth.uid == existing().recipientId
@@ -401,24 +429,26 @@ service cloud.firestore {
           && incoming().ciphertext == existing().ciphertext
           && incoming().iv == existing().iv
           && incoming().createdAt == existing().createdAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'readAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'readAt'])
           && existing().status != 'read'
-          && incoming().status in ['delivered', 'read'];
+          && (
+            (existing().status == 'sent' && incoming().status in ['delivered', 'read'])
+            || (existing().status == 'delivered' && incoming().status == 'read')
+          );
 
         allow delete: if false;
       }
     }
 
     // ---------------------------------------------------------
-    // /reports/{reportId} — Metadata-Only Abuse Reports (Admin read/manage)
+    // /reports/{reportId} — Admin Moderation & Abuse Reports
     // ---------------------------------------------------------
     match /reports/{reportId} {
       allow get: if isValidId(reportId) && isAdmin();
       allow list: if isAdmin();
 
       allow create: if isValidId(reportId)
-        && isSignedIn()
-        && isNotBlocked()
+        && isActiveUser()
         && isValidReport(incoming(), reportId)
         && incoming().reporterUid == request.auth.uid
         && incoming().status == 'open'

@@ -122,13 +122,17 @@ function AppInner() {
             email: (firebaseUser.email || '').trim().toLowerCase(),
             nrNumber: '',
             isBlocked: false,
+            isDeleted: false,
             role: 'user',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+        const friendly = handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+        if (!cancelled) {
+          setBlockedNotice(friendly);
+        }
       }
 
       if (cancelled) return;
@@ -142,22 +146,37 @@ function AppInner() {
             return;
           }
           const data = docSnap.data() as UserProfile;
-          // Immediate enforcement if Admin blocks this user while logged in
-          if (data.isBlocked && !isAdminEmail(data.email)) {
+          const isAdminAccount = isAdminEmail(data.email || firebaseUser.email);
+
+          // Immediate enforcement if Admin deleted/revoked this account
+          if (data.isDeleted && !isAdminAccount) {
             setBlockedNotice(
-              'Your account has been blocked by the administrator. Contact support if you think this is a mistake.'
+              'This account has been deleted and access has been revoked by the administrator.'
             );
             setProfile(null);
             await signOut(auth);
             setProfileLoading(false);
             return;
           }
+
+          // Immediate enforcement if Admin banned this user while logged in
+          if (data.isBlocked && !isAdminAccount) {
+            setBlockedNotice(
+              'Your account has been banned by the administrator. You cannot send or read messages.'
+            );
+            setProfile(null);
+            await signOut(auth);
+            setProfileLoading(false);
+            return;
+          }
+
           setProfile(data);
           setProfileLoading(false);
         },
         (error) => {
           setProfileLoading(false);
-          handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+          const friendly = handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+          setBlockedNotice(friendly);
         }
       );
     };

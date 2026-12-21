@@ -40,7 +40,7 @@ import {
   getCanonicalChatId,
 } from '../lib/crypto';
 import { db } from '../lib/firebaseConfig';
-import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { getFriendlyFirestoreError, handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import {
   formatChatListTime,
   formatDayDivider,
@@ -101,7 +101,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [draftText, setDraftText] = useState('');
-  const [sending, setSending] = useState(false);
+  const [sendingCount, setSendingCount] = useState(0);
   const [sendError, setSendError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedOwn, setCopiedOwn] = useState(false);
@@ -123,10 +123,29 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     openAfterUnlock?: boolean;
   } | null>(null);
 
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const sendChainRef = useRef<Promise<void>>(Promise.resolve());
+  const prevChatIdForScrollRef = useRef<string | null>(null);
+  const receiptAttemptedRef = useRef<Map<string, { delivered?: boolean; read?: boolean }>>(
+    new Map()
+  );
+
+  // Track whether this browser tab / PWA window is currently visible
+  const [isTabActive, setIsTabActive] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      setIsTabActive(document.visibilityState === 'visible');
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
 
   const lockedChatsMap = profile.lockedChats ?? {};
   const blockedUsersList = profile.blockedUsers ?? [];
@@ -215,7 +234,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       },
       (error) => {
         setThreadsLoading(false);
-        handleFirestoreError(error, OperationType.LIST, 'chats');
+        const friendly = handleFirestoreError(error, OperationType.LIST, 'chats');
+        showToast(friendly);
       }
     );
 
@@ -261,39 +281,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         );
         setMessages(decrypted);
         setMessagesLoading(false);
-
-        const unreadIncoming = rawMsgs.filter(
-          (m) => m.recipientId === profile.uid && m.status !== 'read'
-        );
-        if (unreadIncoming.length > 0) {
-          const batch = writeBatch(db);
-          unreadIncoming.slice(0, 25).forEach((m) => {
-            batch.update(doc(db, messagesPath, m.id), {
-              status: 'read',
-              readAt: serverTimestamp(),
-            });
-          });
-          batch.update(doc(db, 'chats', activeChatId), {
-            unreadCounts: {
-              ...activeThread.unreadCounts,
-              [profile.uid]: 0,
-            },
-            updatedAt: serverTimestamp(),
-          });
-          batch.commit().catch(() => {});
-        } else if ((activeThread.unreadCounts?.[profile.uid] ?? 0) > 0) {
-          updateDoc(doc(db, 'chats', activeChatId), {
-            unreadCounts: {
-              ...activeThread.unreadCounts,
-              [profile.uid]: 0,
-            },
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
-        }
       },
       (error) => {
         setMessagesLoading(false);
-        handleFirestoreError(error, OperationType.LIST, messagesPath);
+        const friendly = handleFirestoreError(error, OperationType.LIST, messagesPath);
+        setSendError(friendly);
       }
     );
 
@@ -301,9 +293,148 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChatId, activeIsUnlocked, profile.uid, cryptoRevision]);
 
+  // Delivery & Read Receipts — runs only when chat is open, unlocked, and tab is visible.
+  // All updates are wrapped in try/catch so permission errors never crash the app.
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, activeChatId]);
+    if (!activeChatId || !activeThread || !activeIsUnlocked || !isTabActive) {
+      return;
+    }
+
+    let cancelled = false;
+    const messagesPath = `chats/${activeChatId}/messages`;
+
+    const toDeliver = messages.filter((m) => {
+      if (m.recipientId !== profile.uid || m.status !== 'sent') return false;
+      return !receiptAttemptedRef.current.get(m.id)?.delivered;
+    });
+
+    const toRead = messages.filter((m) => {
+      if (m.recipientId !== profile.uid || m.status === 'read') return false;
+      return !receiptAttemptedRef.current.get(m.id)?.read;
+    });
+
+    const clearUnreadIfNeeded = async () => {
+      if ((activeThread.unreadCounts?.[profile.uid] ?? 0) <= 0) return;
+      try {
+        await updateDoc(doc(db, 'chats', activeChatId), {
+          unreadCounts: {
+            ...activeThread.unreadCounts,
+            [profile.uid]: 0,
+          },
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.warn('Unread count reset skipped:', err);
+      }
+    };
+
+    const syncReceipts = async () => {
+      // Step 1: mark incoming 'sent' messages as 'delivered' with deliveredAt
+      if (toDeliver.length > 0) {
+        const chunk = toDeliver.slice(0, 25);
+        chunk.forEach((m) => {
+          const prev = receiptAttemptedRef.current.get(m.id) ?? {};
+          receiptAttemptedRef.current.set(m.id, { ...prev, delivered: true });
+        });
+
+        try {
+          const batch = writeBatch(db);
+          chunk.forEach((m) => {
+            batch.update(doc(db, messagesPath, m.id), {
+              status: 'delivered',
+              deliveredAt: serverTimestamp(),
+            });
+          });
+          await batch.commit();
+        } catch (err) {
+          // Graceful fallback if published rules only allow ['status', 'readAt']
+          try {
+            const fallbackBatch = writeBatch(db);
+            chunk.forEach((m) => {
+              fallbackBatch.update(doc(db, messagesPath, m.id), {
+                status: 'delivered',
+              });
+            });
+            await fallbackBatch.commit();
+          } catch (fallbackErr) {
+            console.warn('Delivery receipt update skipped:', err, fallbackErr);
+          }
+        }
+      }
+
+      if (cancelled) return;
+
+      // Step 2: once visible in active unlocked thread, mark incoming messages 'read'
+      if (toRead.length > 0) {
+        if (toDeliver.length > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+          if (cancelled || document.visibilityState !== 'visible') return;
+        }
+
+        const chunk = toRead.slice(0, 25);
+        chunk.forEach((m) => {
+          const prev = receiptAttemptedRef.current.get(m.id) ?? {};
+          receiptAttemptedRef.current.set(m.id, { ...prev, delivered: true, read: true });
+        });
+
+        try {
+          const batch = writeBatch(db);
+          chunk.forEach((m) => {
+            batch.update(doc(db, messagesPath, m.id), {
+              status: 'read',
+              readAt: serverTimestamp(),
+            });
+          });
+          await batch.commit();
+        } catch (err) {
+          console.warn('Read receipt update skipped:', err);
+        }
+      }
+
+      if (!cancelled) {
+        await clearUnreadIfNeeded();
+      }
+    };
+
+    syncReceipts();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChatId, activeThread, activeIsUnlocked, isTabActive, messages, profile.uid]);
+
+  // Scroll ONLY the message feed container (never the outer viewport)
+  const scrollToLatestMessage = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const container = feedRef.current;
+    if (!container) return;
+    container.scrollTo({
+      top: container.scrollHeight,
+      behavior,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!activeChatId || !activeIsUnlocked) {
+      prevChatIdForScrollRef.current = null;
+      return;
+    }
+    const switchedChat = prevChatIdForScrollRef.current !== activeChatId;
+    prevChatIdForScrollRef.current = activeChatId;
+    const raf = window.requestAnimationFrame(() => {
+      scrollToLatestMessage(switchedChat ? 'auto' : 'smooth');
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [messages.length, activeChatId, activeIsUnlocked, scrollToLatestMessage]);
+
+  // Keep latest message visible when the mobile virtual keyboard opens/resizes
+  useEffect(() => {
+    if (!activeChatId || !activeIsUnlocked || !window.visualViewport) return;
+    const handleViewportResize = () => {
+      window.requestAnimationFrame(() => scrollToLatestMessage('auto'));
+    };
+    window.visualViewport.addEventListener('resize', handleViewportResize);
+    return () => window.visualViewport?.removeEventListener('resize', handleViewportResize);
+  }, [activeChatId, activeIsUnlocked, scrollToLatestMessage]);
 
   const handleOpenThread = (thread: DecryptedChatThread) => {
     setRowMenuChatId(null);
@@ -384,7 +515,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           : `Unblocked ${thread.peerName}. You can chat again.`
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `chats/${thread.chatId}`);
+      const friendly = handleFirestoreError(err, OperationType.UPDATE, `chats/${thread.chatId}`);
+      showToast(friendly);
     }
   };
 
@@ -419,88 +551,98 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     showToast('Chat lock removed.');
   };
 
-  const handleSendMessage = async (e?: React.FormEvent) => {
+  const handleSendMessage = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!activeThread || sending) return;
+    if (!activeThread) return;
     if (activeThread.blockedByMe || activeThread.blockedByPeer) {
       setSendError('Messaging is disabled for this blocked conversation.');
       return;
     }
 
     const text = draftText.trim();
-    if (!text) return;
+    if (!text) {
+      inputRef.current?.focus({ preventScroll: true });
+      return;
+    }
     if (text.length > 2000) {
       setSendError('Message is too long (maximum 2,000 characters).');
+      inputRef.current?.focus({ preventScroll: true });
       return;
     }
 
-    setSending(true);
+    // Clear only the text immediately and keep focus right inside the input (no blur, no disable, no toast)
+    const targetThread = activeThread;
     setSendError(null);
-    const previousDraft = draftText;
     setDraftText('');
-
-    try {
-      const encrypted = await encryptMessageText(
-        text,
-        activeThread.chatId,
-        activeThread.participantIds
-      );
-      const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
-      const encryptedPreview = await encryptMessageText(
-        previewSnippet,
-        activeThread.chatId,
-        activeThread.participantIds
-      );
-
-      const messageRef = doc(collection(db, 'chats', activeThread.chatId, 'messages'));
-      const peerUid = activeThread.peerUid;
-      const currentPeerUnread = Number(activeThread.unreadCounts?.[peerUid] ?? 0);
-
-      const batch = writeBatch(db);
-      batch.set(messageRef, {
-        id: messageRef.id,
-        chatId: activeThread.chatId,
-        senderId: profile.uid,
-        recipientId: peerUid,
-        ciphertext: encrypted.ciphertext,
-        iv: encrypted.iv,
-        status: 'sent',
-        createdAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'chats', activeThread.chatId), {
-        participantNames: {
-          ...activeThread.participantNames,
-          [profile.uid]: profile.displayName,
-        },
-        participantNumbers: {
-          ...activeThread.participantNumbers,
-          [profile.uid]: profile.nrNumber,
-        },
-        lastMessageCiphertext: encryptedPreview.ciphertext,
-        lastMessageIv: encryptedPreview.iv,
-        lastMessageSenderId: profile.uid,
-        lastMessageAt: serverTimestamp(),
-        unreadCounts: {
-          [profile.uid]: 0,
-          [peerUid]: currentPeerUnread + 1,
-        },
-        updatedAt: serverTimestamp(),
-      });
-
-      await batch.commit();
-      inputRef.current?.focus();
-    } catch (err) {
-      setDraftText(previousDraft);
-      const msg = err instanceof Error ? err.message : 'Failed to send message.';
-      if (msg.includes('permission') || msg.includes('Missing or insufficient')) {
-        setSendError('Message could not be sent. This chat may be blocked or restricted.');
-      } else {
-        setSendError('Could not deliver message. Please check your connection.');
-      }
-      console.error(err);
-    } finally {
-      setSending(false);
+    if (inputRef.current) {
+      inputRef.current.style.height = 'auto';
+      inputRef.current.focus({ preventScroll: true });
     }
+    window.requestAnimationFrame(() => {
+      scrollToLatestMessage('smooth');
+      inputRef.current?.focus({ preventScroll: true });
+    });
+
+    setSendingCount((c) => c + 1);
+
+    // Chain outgoing writes sequentially so rapid Enter/Send taps preserve order without blocking typing
+    sendChainRef.current = sendChainRef.current
+      .then(async () => {
+        const encrypted = await encryptMessageText(
+          text,
+          targetThread.chatId,
+          targetThread.participantIds
+        );
+        const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
+        const encryptedPreview = await encryptMessageText(
+          previewSnippet,
+          targetThread.chatId,
+          targetThread.participantIds
+        );
+
+        const messageRef = doc(collection(db, 'chats', targetThread.chatId, 'messages'));
+        const peerUid = targetThread.peerUid;
+        const currentPeerUnread = Number(targetThread.unreadCounts?.[peerUid] ?? 0);
+
+        const batch = writeBatch(db);
+        batch.set(messageRef, {
+          id: messageRef.id,
+          chatId: targetThread.chatId,
+          senderId: profile.uid,
+          recipientId: peerUid,
+          ciphertext: encrypted.ciphertext,
+          iv: encrypted.iv,
+          status: 'sent',
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'chats', targetThread.chatId), {
+          participantNames: {
+            ...targetThread.participantNames,
+            [profile.uid]: profile.displayName,
+          },
+          participantNumbers: {
+            ...targetThread.participantNumbers,
+            [profile.uid]: profile.nrNumber,
+          },
+          lastMessageCiphertext: encryptedPreview.ciphertext,
+          lastMessageIv: encryptedPreview.iv,
+          lastMessageSenderId: profile.uid,
+          lastMessageAt: serverTimestamp(),
+          unreadCounts: {
+            [profile.uid]: 0,
+            [peerUid]: currentPeerUnread + 1,
+          },
+          updatedAt: serverTimestamp(),
+        });
+
+        await batch.commit();
+      })
+      .catch((err) => {
+        setSendError(getFriendlyFirestoreError(err, 'Could not deliver message. Please try again.'));
+      })
+      .finally(() => {
+        setSendingCount((c) => Math.max(0, c - 1));
+      });
   };
 
   const filteredThreads = useMemo(() => {
@@ -554,7 +696,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   );
 
   return (
-    <div className="h-screen w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden">
+    <div className="h-[100dvh] w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden">
       {isForcedMobile && (
         <div className="hidden sm:flex items-center justify-between gap-4 px-5 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <BrandLogo size="sm" />
@@ -566,7 +708,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       )}
 
       <div
-        className={`flex-1 flex overflow-hidden mx-auto w-full ${
+        className={`flex-1 min-h-0 flex overflow-hidden mx-auto w-full ${
           isForcedMobile
             ? 'max-w-[430px] sm:my-4 sm:rounded-[32px] sm:border sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl bg-white dark:bg-slate-900'
             : 'bg-white dark:bg-slate-900'
@@ -574,7 +716,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       >
         {/* LEFT SIDEBAR */}
         <aside
-          className={`${sidebarVisibilityClass} flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 h-full`}
+          className={`${sidebarVisibilityClass} flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 h-full min-h-0 overflow-hidden`}
         >
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
             <BrandLogo size="sm" />
@@ -845,7 +987,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         </aside>
 
         {/* RIGHT PANEL */}
-        <section className={`${chatPaneVisibilityClass} flex-col h-full nr-chat-canvas relative`}>
+        <section
+          className={`${chatPaneVisibilityClass} flex-col h-full min-h-0 overflow-hidden nr-chat-canvas relative`}
+        >
           {!activeThread ? (
             <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
               <div className="rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-sm p-10 max-w-md shadow-xs">
@@ -853,7 +997,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <BrandLogo size="lg" showWordmark={false} />
                 </div>
                 <h2 className="mt-5 font-display text-xl font-bold text-slate-900 dark:text-white">
-                  End-to-End Encrypted Messaging
+                  Private Encrypted Messaging
                 </h2>
                 <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
                   Select a chat or start a new private thread using a 10-Digit NR Virtual ID
@@ -1063,14 +1207,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
               </header>
 
-              {/* Messages Feed */}
-              <div className="flex-1 overflow-y-auto nr-scroll px-4 sm:px-6 py-5 space-y-4">
+              {/* Messages Feed — ONLY this area scrolls */}
+              <div
+                ref={feedRef}
+                className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain nr-scroll px-3.5 sm:px-6 py-4 space-y-4"
+              >
                 <div className="mx-auto max-w-md text-center rounded-xl bg-white/85 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 px-4 py-2 text-[11px] text-slate-600 dark:text-slate-400">
-                  Messages are end-to-end encrypted with AES-GCM 256-bit before saving. Only you and{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">
-                    {activeThread.peerName}
-                  </strong>{' '}
-                  can read them.
+                  Messages are encrypted with AES-GCM 256-bit in storage. Flagged accounts may be
+                  reviewed by Admin moderation — set a custom passphrase in Security for
+                  zero-knowledge privacy.
                 </div>
 
                 {messagesLoading ? (
@@ -1121,14 +1266,26 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                 <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
                                 {mine &&
                                   (msg.status === 'read' ? (
-                                    <CheckCheck
-                                      className="h-3.5 w-3.5 text-sky-200"
-                                      aria-label="Read"
-                                    />
+                                    <span title="Read" className="inline-flex">
+                                      <CheckCheck
+                                        className="h-3.5 w-3.5 text-sky-300"
+                                        aria-label="Read"
+                                      />
+                                    </span>
                                   ) : msg.status === 'delivered' ? (
-                                    <CheckCheck className="h-3.5 w-3.5 opacity-80" aria-label="Delivered" />
+                                    <span title="Delivered" className="inline-flex">
+                                      <CheckCheck
+                                        className="h-3.5 w-3.5 text-slate-200"
+                                        aria-label="Delivered"
+                                      />
+                                    </span>
                                   ) : (
-                                    <Check className="h-3.5 w-3.5 opacity-80" aria-label="Sent" />
+                                    <span title="Sent" className="inline-flex">
+                                      <Check
+                                        className="h-3.5 w-3.5 text-emerald-100/65"
+                                        aria-label="Sent"
+                                      />
+                                    </span>
                                   ))}
                               </div>
                             </div>
@@ -1143,14 +1300,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
               {/* Error Bar */}
               {sendError && (
-                <div className="px-4 py-2 bg-rose-50 dark:bg-rose-950/60 border-t border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+                <div className="shrink-0 px-4 py-2 bg-rose-50 dark:bg-rose-950/60 border-t border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
                   {sendError}
                 </div>
               )}
 
-              {/* Bottom Composer OR Block Banner */}
+              {/* Bottom Composer OR Block Banner — sticky/fixed at bottom with safe-area padding */}
               {conversationBlocked ? (
-                <div className="px-4 py-4 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center">
+                <div className="px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center">
                   {activeThread.blockedByMe ? (
                     <button
                       type="button"
@@ -1169,16 +1326,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               ) : (
                 <form
                   onSubmit={handleSendMessage}
-                  className="px-3 sm:px-4 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-end gap-2 shrink-0"
+                  className="shrink-0 w-full px-3 sm:px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-end gap-2"
                 >
                   <textarea
                     ref={inputRef}
                     rows={1}
                     maxLength={2000}
+                    enterKeyHint="send"
                     value={draftText}
                     onChange={(e) => {
                       setDraftText(e.target.value);
-                      setSendError(null);
+                      if (sendError) setSendError(null);
+                      const el = e.currentTarget;
+                      el.style.height = 'auto';
+                      el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.shiftKey) {
@@ -1186,14 +1347,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         handleSendMessage();
                       }
                     }}
-                    placeholder="Type an encrypted message..."
-                    className="flex-1 max-h-32 resize-none rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    placeholder="Message"
+                    className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
                   />
                   <button
                     type="submit"
-                    disabled={sending || !draftText.trim()}
+                    onMouseDown={(e) => e.preventDefault()}
+                    disabled={!draftText.trim()}
                     aria-label="Send message"
-                    className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    data-sending={sendingCount > 0 ? 'true' : undefined}
+                    className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                   >
                     <Send className="h-4 w-4" />
                   </button>

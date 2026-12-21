@@ -71,7 +71,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   const [nameInput, setNameInput] = useState(profile.displayName);
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [unblockingUid, setUnblockingUid] = useState<string | null>(null);
   const [showBlockedView, setShowBlockedView] = useState(false);
@@ -128,9 +128,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
         });
       }
       await batch.commit();
-      setFeedback('Display name updated.');
+      setFeedback({ text: 'Display name updated.' });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}`);
+      const friendly = handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}`);
+      setFeedback({ text: friendly, isError: true });
     } finally {
       setSaving(false);
     }
@@ -153,9 +154,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           updatedAt: serverTimestamp(),
         });
       }
-      setFeedback('User unblocked. You can message each other again.');
+      setFeedback({ text: 'User unblocked. You can message each other again.' });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}`);
+      const friendly = handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}`);
+      setFeedback({ text: friendly, isError: true });
     } finally {
       setUnblockingUid(null);
     }
@@ -167,9 +169,14 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     setFeedback(null);
     try {
       await sendEmailVerification(auth.currentUser);
-      setFeedback('Verification email sent. Check your inbox and tap Refresh Status.');
+      setFeedback({
+        text: 'Verification email sent. Check your inbox and tap Refresh Status.',
+      });
     } catch {
-      setFeedback('Could not send right now. Please wait a minute and try again.');
+      setFeedback({
+        text: 'Could not send right now. Please wait a minute and try again.',
+        isError: true,
+      });
     } finally {
       setVerifying(false);
     }
@@ -273,8 +280,14 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
               )}
 
               {feedback && (
-                <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                  {feedback}
+                <p
+                  className={`text-xs font-medium ${
+                    feedback.isError
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {feedback.text}
                 </p>
               )}
             </div>
@@ -309,7 +322,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                     My 10-Digit NR Virtual ID
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
-                    App-only ID, not a telecom/SIM mobile number
+                    App-only ID, not a telecom/SIM mobile number · Permanently locked to your account
                   </p>
                   <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-4 py-3">
                     <span className="font-mono text-base font-bold tracking-wider tabular-nums text-slate-900 dark:text-white">
@@ -412,8 +425,14 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
               </div>
 
               {feedback && (
-                <p className="mt-3 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                  {feedback}
+                <p
+                  className={`mt-3 text-xs font-medium ${
+                    feedback.isError
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {feedback.text}
                 </p>
               )}
 

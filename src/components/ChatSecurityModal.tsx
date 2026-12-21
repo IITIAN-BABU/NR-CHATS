@@ -80,7 +80,7 @@ export const ChatSecurityModal: React.FC<ChatSecurityModalProps> = ({
                 id="security-modal-title"
                 className="font-display text-base font-bold text-slate-900 dark:text-white"
               >
-                End-to-End Encryption
+                Encryption & Privacy
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {thread.peerName} · {formatNrNumber(thread.peerNumber)}
@@ -98,10 +98,14 @@ export const ChatSecurityModal: React.FC<ChatSecurityModalProps> = ({
         </div>
 
         <p className="mt-4 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-          Every message in this chat is encrypted on your device using{' '}
-          <strong className="text-slate-900 dark:text-white">AES-GCM 256-bit</strong> with a unique
-          random IV before reaching Cloud Firestore. Not even the Admin Panel can read message
-          contents.
+          Every message is encrypted on your device with{' '}
+          <strong className="text-slate-900 dark:text-white">AES-GCM 256-bit</strong> and a unique
+          random IV before reaching Cloud Firestore. With the default automatic key, the verified
+          administrator may audit reported or flagged accounts for safety moderation.
+        </p>
+        <p className="mt-2 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
+          For true zero-knowledge privacy unreadable even to the administrator, agree on a shared
+          custom passphrase below with {thread.peerName}.
         </p>
 
         <div className="mt-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-4 py-3">
@@ -120,11 +124,11 @@ export const ChatSecurityModal: React.FC<ChatSecurityModalProps> = ({
             className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1.5"
           >
             <KeyRound className="h-3.5 w-3.5 text-slate-400" />
-            Optional shared passphrase
+            Custom shared passphrase (Zero-knowledge)
           </label>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-2">
-            Leave blank to use automatic participant key derivation, or agree on a secret word with{' '}
-            {thread.peerName} for extra passphrase-protected secrecy.
+            Leave blank for default cross-device key derivation (subject to flagged-account
+            moderation), or enter a secret phrase shared only with {thread.peerName}.
           </p>
           <input
             id="chat-passphrase"

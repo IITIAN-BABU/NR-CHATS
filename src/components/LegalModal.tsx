@@ -125,13 +125,17 @@ export const LegalModal: React.FC<LegalModalProps> = ({
 
               <section className="space-y-1.5">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  3. Client-Side Encrypted Text Messaging
+                  3. Client-Side Encryption & Moderation Audit
                 </h3>
                 <p>
-                  All text messages are encrypted directly on your device using Web Crypto API
-                  (AES-GCM 256-bit) before being stored in Cloud Firestore. Raw database records
-                  contain only unreadable ciphertext and random initialization vectors. The NR
-                  CHATS Admin Panel cannot read or decrypt private message contents.
+                  Text messages are encrypted on your device using Web Crypto API (AES-GCM 256-bit)
+                  with unique random initialization vectors before reaching Cloud Firestore, so raw
+                  database records store ciphertext instead of plain text. By default, chats use an
+                  automatic participant-derived key so you can message seamlessly across devices; to
+                  enforce anti-abuse safety, the verified NR CHATS administrator may audit
+                  default-key threads linked to reported or flagged accounts during moderation. For
+                  strict zero-knowledge privacy unreadable even to the administrator, set an
+                  optional shared custom passphrase in a chat’s Security settings.
                 </p>
               </section>
 
@@ -143,7 +147,8 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                   If you enable a Chat Lock PIN or password, NR CHATS stores only a salted SHA-256
                   cryptographic hash—never your plain-text PIN. When you submit an abuse report,
                   only the reporter ID, reported Virtual ID, selected reason, optional note, and
-                  timestamp are recorded; private decrypted messages are never attached.
+                  timestamp are saved in the report record; decrypted message text is never copied
+                  into reports.
                 </p>
               </section>
             </>
@@ -161,7 +166,9 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                   NR CHATS provides a unique <strong>10-Digit NR Virtual ID</strong> strictly as an
                   app-only handle to initiate encrypted text chats inside this application. It is
                   not a SIM-based telephone number and must never be misrepresented as a verified
-                  telecom number or government identity.
+                  telecom number or government identity. Once claimed, your Virtual ID is
+                  permanently locked to your account and cannot be changed or claimed by another
+                  user.
                 </p>
               </section>
 
@@ -178,13 +185,13 @@ export const LegalModal: React.FC<LegalModalProps> = ({
 
               <section className="space-y-1.5">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  3. Account Suspension & Virtual ID Release
+                  3. Moderation, Suspension & Virtual ID Reclamation
                 </h3>
                 <p>
-                  You may block or report abusive users directly inside any conversation. Upon
-                  reviewing abuse reports or detecting spam, harassment, or illegal activity, the
-                  NR CHATS administrator reserves the right to immediately suspend (block) the
-                  offending account and release its claimed 10-Digit NR Virtual ID.
+                  You may block or report abusive users directly inside any conversation. For
+                  reported or flagged accounts, the verified NR CHATS administrator may inspect
+                  default-key chat threads strictly for safety moderation and may suspend (ban) the
+                  account, revoke access, or reclaim, lock, or reassign its 10-Digit NR Virtual ID.
                 </p>
               </section>
 
@@ -193,9 +200,10 @@ export const LegalModal: React.FC<LegalModalProps> = ({
                   4. Account Responsibility
                 </h3>
                 <p>
-                  Keep your login password and any per-chat lock PIN safe. Because NR CHATS
-                  encrypts messages client-side and hashes chat lock secrets with SHA-256, lost
-                  optional custom chat passphrases cannot be recovered by the administrator.
+                  Keep your login password, per-chat lock PIN, and any optional custom shared chat
+                  passphrase safe. Because custom passphrases and SHA-256 chat lock hashes never
+                  leave your device in plain text, lost custom passphrases cannot be recovered or
+                  decrypted by the administrator.
                 </p>
               </section>
             </>

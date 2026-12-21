@@ -63,11 +63,8 @@ export const ReportUserModal: React.FC<ReportUserModalProps> = ({
       setSubmitted(true);
       onSubmitted();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('permission') || msg.includes('Missing or insufficient')) {
-        handleFirestoreError(err, OperationType.CREATE, 'reports');
-      }
-      setError('Could not submit report right now. Please try again.');
+      const friendly = handleFirestoreError(err, OperationType.CREATE, 'reports');
+      setError(friendly);
     } finally {
       setSubmitting(false);
     }
@@ -141,8 +138,9 @@ export const ReportUserModal: React.FC<ReportUserModalProps> = ({
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 text-[11px] text-slate-600 dark:text-slate-400 flex items-start gap-2">
               <ShieldAlert className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                Your privacy stays protected: only Virtual IDs, your selected reason, and optional
-                note are sent to the Admin Panel. Private messages are never attached.
+                Only Virtual IDs, your selected reason, and optional note are saved inside the
+                report. Message text is never copied into reports; the administrator reviews
+                flagged accounts separately for safety moderation.
               </span>
             </div>
 

@@ -20,6 +20,8 @@ export interface UserProfile {
   email: string;
   nrNumber: string;
   isBlocked: boolean;
+  isDeleted?: boolean;
+  deletedAt?: Timestamp | null;
   role: 'user' | 'admin';
   blockedUsers?: string[];
   lockedChats?: Record<string, ChatLockEntry>;
@@ -31,6 +33,7 @@ export interface NumberClaim {
   nrNumber: string;
   ownerUid: string;
   displayName: string;
+  isReserved?: boolean;
   claimedAt: Timestamp | null;
 }
 
@@ -58,6 +61,7 @@ export interface EncryptedMessage {
   iv: string;
   status: MessageStatus;
   createdAt: Timestamp | null;
+  deliveredAt?: Timestamp | null;
   readAt?: Timestamp | null;
 }
 

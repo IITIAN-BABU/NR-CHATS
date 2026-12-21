@@ -3,6 +3,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { AlertCircle, ArrowLeft, ArrowRight, Hash, Loader2, Search, X } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { db } from '../lib/firebaseConfig';
+import { getFriendlyFirestoreError } from '../lib/firestoreErrors';
 import {
   formatNrNumber,
   getAvatarTone,
@@ -65,14 +66,19 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         return;
       }
       const data = snap.data() as NumberClaim;
+      if (data.isReserved) {
+        setError('This 10-Digit NR Virtual ID is reserved by the administrator.');
+        return;
+      }
       if (data.ownerUid === currentUser.uid) {
         setError('That is your own NR Number.');
         return;
       }
       setResult(data);
     } catch (err) {
-      console.error(err);
-      setError('Unable to look up that number right now. Please try again.');
+      setError(
+        getFriendlyFirestoreError(err, 'Unable to look up that number right now. Please try again.')
+      );
     } finally {
       setSearching(false);
     }
@@ -86,7 +92,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       await onStartChat(result);
       handleClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open chat thread.');
+      setError(getFriendlyFirestoreError(err, 'Could not open chat thread.'));
     } finally {
       setStarting(false);
     }

@@ -10,7 +10,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { db } from '../lib/firebaseConfig';
-import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { getFriendlyFirestoreError, handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import {
   formatNrNumber,
   generateCandidateNumbers,
@@ -31,7 +31,7 @@ interface ClaimNumberScreenProps {
   onClaimed: (nrNumber: string) => void;
 }
 
-type AvailabilityState = 'idle' | 'checking' | 'available' | 'taken';
+type AvailabilityState = 'idle' | 'checking' | 'available' | 'taken' | 'reserved';
 
 export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
   profile,
@@ -109,7 +109,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
         const snap = await getDoc(doc(db, 'numbers', digits));
         if (cancelled) return;
         if (snap.exists()) {
-          setCustomStatus('taken');
+          setCustomStatus(snap.data()?.isReserved ? 'reserved' : 'taken');
         } else {
           setCustomStatus('available');
           setSelectedNumber(digits);
@@ -117,7 +117,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
       } catch (err) {
         if (!cancelled) {
           setCustomStatus('idle');
-          console.error(err);
+          setError(getFriendlyFirestoreError(err, 'Could not verify availability right now.'));
         }
       }
     }, 350);
@@ -153,15 +153,25 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
           throw new Error('Your account profile is still initializing. Please try again.');
         }
         const userData = userSnap.data();
+        if (userData.isDeleted) {
+          throw new Error('account-deleted');
+        }
         if (userData.isBlocked) {
-          throw new Error('Your account is currently blocked by the administrator.');
+          throw new Error('Your account has been banned by the administrator.');
         }
         if (userData.nrNumber) {
-          throw new Error(`You already hold the number ${formatNrNumber(userData.nrNumber)}.`);
+          throw new Error(
+            `Your Virtual ID ${formatNrNumber(userData.nrNumber)} is permanently locked to your account and cannot be changed.`
+          );
         }
         if (numberSnap.exists()) {
+          if (numberSnap.data()?.isReserved) {
+            throw new Error(
+              `The number ${formatNrNumber(target)} is reserved by the administrator and cannot be claimed.`
+            );
+          }
           throw new Error(
-            `The number ${formatNrNumber(target)} was just claimed by someone else. Please pick another.`
+            `number-already-claimed: ${formatNrNumber(target)} was just claimed by someone else.`
           );
         }
 
@@ -169,6 +179,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
           nrNumber: target,
           ownerUid: profile.uid,
           displayName: profile.displayName.slice(0, 60),
+          isReserved: false,
           claimedAt: serverTimestamp(),
         });
 
@@ -180,12 +191,13 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
 
       onClaimed(target);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to claim this number.';
-      if (msg.includes('permission-denied') || msg.includes('Missing or insufficient')) {
-        handleFirestoreError(err, OperationType.WRITE, `numbers/${target}`);
-      }
-      setError(msg);
-      if (msg.includes('just claimed')) {
+      const friendly = handleFirestoreError(err, OperationType.WRITE, `numbers/${target}`);
+      setError(friendly);
+      const rawMsg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      if (rawMsg.includes('reserved')) {
+        setCustomStatus('reserved');
+        loadAvailableSuggestions();
+      } else if (rawMsg.includes('already-claimed') || rawMsg.includes('already claimed')) {
         setCustomStatus('taken');
         loadAvailableSuggestions();
       }
@@ -197,7 +209,11 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
   const canClaim =
     isValidTenDigitNumber(selectedNumber) &&
     !claiming &&
-    !(customInput.length > 0 && normalizeNrNumber(customInput) === selectedNumber && customStatus === 'taken');
+    !(
+      customInput.length > 0 &&
+      normalizeNrNumber(customInput) === selectedNumber &&
+      (customStatus === 'taken' || customStatus === 'reserved')
+    );
 
   return (
     <div className="min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
@@ -288,6 +304,12 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
                   <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
                     <AlertCircle className="h-3.5 w-3.5" />
                     Taken
+                  </span>
+                )}
+                {customStatus === 'reserved' && (
+                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                    <AlertCircle className="h-3.5 w-3.5" />
+                    Reserved
                   </span>
                 )}
               </div>

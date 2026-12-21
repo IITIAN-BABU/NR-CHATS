@@ -8,16 +8,22 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import {
+  AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Ban,
   CheckCircle2,
+  Eye,
   Flag,
   Hash,
+  KeyRound,
   Lock,
   LogOut,
   MailCheck,
@@ -25,14 +31,32 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Trash2,
   Unlink,
   Users,
+  X,
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
+import { decryptMessageText } from '../lib/crypto';
 import { ADMIN_EMAIL, auth, db, isAdminEmail } from '../lib/firebaseConfig';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
-import { formatJoinDate, formatNrNumber, getAvatarTone, getInitials } from '../lib/formatters';
-import type { AbuseReport, ThemeMode, UserProfile } from '../types/chat';
+import {
+  formatChatListTime,
+  formatJoinDate,
+  formatMessageTime,
+  formatNrNumber,
+  getAvatarTone,
+  getInitials,
+  isValidTenDigitNumber,
+  normalizeNrNumber,
+} from '../lib/formatters';
+import type {
+  AbuseReport,
+  ChatThread,
+  EncryptedMessage,
+  ThemeMode,
+  UserProfile,
+} from '../types/chat';
 import { BrandLogo } from './BrandLogo';
 import { ThemeToggle } from './ViewportControls';
 
@@ -46,8 +70,18 @@ interface AdminDashboardProps {
   onSignOut: () => void;
 }
 
-type StatusFilter = 'all' | 'active' | 'blocked';
-type AdminTab = 'users' | 'reports';
+type StatusFilter = 'all' | 'active' | 'banned' | 'deleted';
+type AdminTab = 'users' | 'moderation';
+
+interface AuditMessageView extends EncryptedMessage {
+  plaintext: string;
+  decryptedOk: boolean;
+}
+
+interface NoticeState {
+  text: string;
+  tone: 'success' | 'error';
+}
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   currentUser,
@@ -70,15 +104,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
-    type: 'block' | 'unblock' | 'release';
+    type: 'block' | 'unblock' | 'release' | 'delete';
     user: UserProfile;
   } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<NoticeState | null>(null);
   const [verifySending, setVerifySending] = useState(false);
 
-  const { requestBack: requestReportsBack } = useBackHandler(
-    'admin-reports',
-    activeTab === 'reports',
+  // Manage / Reserve / Reassign Virtual ID modal state
+  const [manageIdUser, setManageIdUser] = useState<UserProfile | null>(null);
+  const [manageIdInput, setManageIdInput] = useState('');
+  const [manageIdMode, setManageIdMode] = useState<'reassign' | 'reserve'>('reassign');
+  const [manageIdTargetUid, setManageIdTargetUid] = useState('');
+  const [manageIdBusy, setManageIdBusy] = useState(false);
+  const [manageIdError, setManageIdError] = useState<string | null>(null);
+
+  // Flagged-account thread audit modal state
+  const [auditTarget, setAuditTarget] = useState<{
+    uid: string;
+    name: string;
+    nrNumber: string;
+    reason?: string;
+  } | null>(null);
+  const [auditThreads, setAuditThreads] = useState<ChatThread[]>([]);
+  const [auditThreadsLoading, setAuditThreadsLoading] = useState(false);
+  const [selectedAuditThread, setSelectedAuditThread] = useState<ChatThread | null>(null);
+  const [auditMessages, setAuditMessages] = useState<AuditMessageView[]>([]);
+  const [auditMessagesLoading, setAuditMessagesLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+
+  const closeManageIdModal = useCallback(() => {
+    setManageIdUser(null);
+    setManageIdError(null);
+    setManageIdInput('');
+  }, []);
+
+  const closeAuditModal = useCallback(() => {
+    setAuditTarget(null);
+    setAuditThreads([]);
+    setSelectedAuditThread(null);
+    setAuditMessages([]);
+    setAuditError(null);
+  }, []);
+
+  const { requestBack: requestModerationBack } = useBackHandler(
+    'admin-moderation',
+    activeTab === 'moderation',
     () => setActiveTab('users')
   );
   const { requestBack: requestConfirmBack } = useBackHandler(
@@ -86,10 +156,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     Boolean(confirmAction),
     () => setConfirmAction(null)
   );
+  const { requestBack: requestManageIdBack } = useBackHandler(
+    'admin-manage-id',
+    Boolean(manageIdUser),
+    closeManageIdModal
+  );
+  const { requestBack: requestAuditBack } = useBackHandler(
+    'admin-audit',
+    Boolean(auditTarget),
+    closeAuditModal
+  );
+  const { requestBack: requestAuditThreadBack } = useBackHandler(
+    'admin-audit-thread',
+    Boolean(auditTarget && selectedAuditThread),
+    () => {
+      setSelectedAuditThread(null);
+      setAuditMessages([]);
+      setAuditError(null);
+    }
+  );
 
   const handleHeaderBack = () => {
-    if (activeTab === 'reports') {
-      requestReportsBack();
+    if (activeTab === 'moderation') {
+      requestModerationBack();
     } else {
       onOpenChats();
     }
@@ -118,7 +207,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setChatThreadsCount(chatsCountSnap.data().count);
         setReports(reportsSnap.docs.map((d) => d.data() as AbuseReport));
       } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'users');
+        const friendly = handleFirestoreError(err, OperationType.LIST, 'users');
+        setNotice({ text: friendly, tone: 'error' });
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -143,15 +233,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setUsers((prev) =>
         prev.map((u) => (u.uid === target.uid ? { ...u, isBlocked: nextBlocked } : u))
       );
-      setNotice(`${target.displayName} has been ${nextBlocked ? 'blocked' : 'reactivated'}.`);
+      setNotice({
+        text: `${target.displayName} has been ${nextBlocked ? 'banned' : 'unbanned'}.`,
+        tone: 'success',
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`);
+      const friendly = handleFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`);
+      setNotice({ text: friendly, tone: 'error' });
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleReleaseNumber = async (target: UserProfile) => {
+  const handleReclaimNumber = async (target: UserProfile) => {
     if (!target.nrNumber) return;
     setBusyId(target.uid);
     setConfirmAction(null);
@@ -169,13 +263,252 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         prev.map((u) => (u.uid === target.uid ? { ...u, nrNumber: '' } : u))
       );
       setClaimedNumbersCount((c) => Math.max(0, c - 1));
-      setNotice(
-        `Released Virtual ID ${formatNrNumber(releasedNum)} from ${target.displayName}.`
-      );
+      setNotice({
+        text: `Reclaimed Virtual ID ${formatNrNumber(releasedNum)} from ${target.displayName}.`,
+        tone: 'success',
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `numbers/${target.nrNumber}`);
+      const friendly = handleFirestoreError(
+        err,
+        OperationType.WRITE,
+        `numbers/${target.nrNumber}`
+      );
+      setNotice({ text: friendly, tone: 'error' });
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleDeleteUser = async (target: UserProfile) => {
+    setBusyId(target.uid);
+    setConfirmAction(null);
+    setNotice(null);
+    try {
+      const previousNumber = target.nrNumber;
+      const batch = writeBatch(db);
+      if (previousNumber) {
+        batch.delete(doc(db, 'numbers', previousNumber));
+      }
+      batch.update(doc(db, 'users', target.uid), {
+        isDeleted: true,
+        isBlocked: true,
+        nrNumber: '',
+        deletedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === target.uid
+            ? { ...u, isDeleted: true, isBlocked: true, nrNumber: '' }
+            : u
+        )
+      );
+      if (previousNumber) {
+        setClaimedNumbersCount((c) => Math.max(0, c - 1));
+      }
+      setNotice({
+        text: `Deleted profile & revoked access for ${target.displayName}${
+          previousNumber ? ` (reclaimed ${formatNrNumber(previousNumber)})` : ''
+        }.`,
+        tone: 'success',
+      });
+    } catch (err) {
+      const friendly = handleFirestoreError(err, OperationType.UPDATE, `users/${target.uid}`);
+      setNotice({ text: friendly, tone: 'error' });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openManageIdModal = (user: UserProfile) => {
+    setManageIdUser(user);
+    setManageIdInput(user.nrNumber || '');
+    setManageIdMode(user.isDeleted ? 'reserve' : 'reassign');
+    setManageIdTargetUid(user.isDeleted ? '' : user.uid);
+    setManageIdError(null);
+  };
+
+  const handleSubmitManageId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const digits = normalizeNrNumber(manageIdInput);
+    if (!isValidTenDigitNumber(digits)) {
+      setManageIdError('Enter a valid 10-digit NR Virtual ID.');
+      return;
+    }
+
+    if (manageIdMode === 'reassign') {
+      const targetUser = users.find((u) => u.uid === manageIdTargetUid);
+      if (!targetUser || targetUser.isDeleted) {
+        setManageIdError('Please select an active, non-deleted account to receive this ID.');
+        return;
+      }
+    }
+
+    setManageIdBusy(true);
+    setManageIdError(null);
+    try {
+      await runTransaction(db, async (tx) => {
+        const newNumRef = doc(db, 'numbers', digits);
+        const newNumSnap = await tx.get(newNumRef);
+        const existingOwnerUid = newNumSnap.exists()
+          ? (newNumSnap.data()?.ownerUid as string | undefined)
+          : undefined;
+
+        if (manageIdMode === 'reserve') {
+          if (existingOwnerUid && existingOwnerUid !== currentUser.uid) {
+            const prevOwnerRef = doc(db, 'users', existingOwnerUid);
+            const prevOwnerSnap = await tx.get(prevOwnerRef);
+            if (prevOwnerSnap.exists() && prevOwnerSnap.data()?.nrNumber === digits) {
+              tx.update(prevOwnerRef, {
+                nrNumber: '',
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+
+          tx.set(newNumRef, {
+            nrNumber: digits,
+            ownerUid: currentUser.uid,
+            displayName: 'Reserved (Admin)',
+            isReserved: true,
+            claimedAt: serverTimestamp(),
+          });
+          return;
+        }
+
+        const targetUserRef = doc(db, 'users', manageIdTargetUid);
+        const targetUserSnap = await tx.get(targetUserRef);
+        if (!targetUserSnap.exists()) {
+          throw new Error('Target user profile no longer exists.');
+        }
+        const targetData = targetUserSnap.data() as UserProfile;
+        if (targetData.isDeleted) {
+          throw new Error('Cannot assign a Virtual ID to a deleted account.');
+        }
+
+        // If the target user previously owned a different number, delete it cleanly
+        if (targetData.nrNumber && targetData.nrNumber !== digits) {
+          tx.delete(doc(db, 'numbers', targetData.nrNumber));
+        }
+
+        // If another user currently holds `digits`, clear their nrNumber field
+        if (existingOwnerUid && existingOwnerUid !== manageIdTargetUid) {
+          const prevOwnerRef = doc(db, 'users', existingOwnerUid);
+          const prevOwnerSnap = await tx.get(prevOwnerRef);
+          if (prevOwnerSnap.exists() && prevOwnerSnap.data()?.nrNumber === digits) {
+            tx.update(prevOwnerRef, {
+              nrNumber: '',
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
+        tx.set(newNumRef, {
+          nrNumber: digits,
+          ownerUid: targetData.uid,
+          displayName: targetData.displayName.slice(0, 60),
+          isReserved: false,
+          claimedAt: serverTimestamp(),
+        });
+
+        tx.update(targetUserRef, {
+          nrNumber: digits,
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      await loadAdminData(true);
+      setNotice({
+        text:
+          manageIdMode === 'reserve'
+            ? `Locked & reserved Virtual ID ${formatNrNumber(digits)} (admin-only).`
+            : `Assigned Virtual ID ${formatNrNumber(digits)} successfully.`,
+        tone: 'success',
+      });
+      closeManageIdModal();
+    } catch (err) {
+      const friendly = handleFirestoreError(err, OperationType.WRITE, `numbers/${digits}`);
+      setManageIdError(friendly);
+    } finally {
+      setManageIdBusy(false);
+    }
+  };
+
+  const handleOpenAudit = async (target: {
+    uid: string;
+    name: string;
+    nrNumber: string;
+    reason?: string;
+  }) => {
+    setAuditTarget(target);
+    setSelectedAuditThread(null);
+    setAuditMessages([]);
+    setAuditError(null);
+    setAuditThreadsLoading(true);
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'chats'),
+          where('participantIds', 'array-contains', target.uid),
+          limit(50)
+        )
+      );
+      const list = snap.docs.map((d) => d.data() as ChatThread);
+      list.sort((a, b) => (b.lastMessageAt?.toMillis() ?? 0) - (a.lastMessageAt?.toMillis() ?? 0));
+      setAuditThreads(list);
+    } catch (err) {
+      const friendly = handleFirestoreError(err, OperationType.LIST, 'chats');
+      setAuditError(friendly);
+    } finally {
+      setAuditThreadsLoading(false);
+    }
+  };
+
+  const handleSelectAuditThread = async (thread: ChatThread) => {
+    setSelectedAuditThread(thread);
+    setAuditMessages([]);
+    setAuditError(null);
+    setAuditMessagesLoading(true);
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'chats', thread.chatId, 'messages'),
+          orderBy('createdAt', 'asc'),
+          limit(100)
+        )
+      );
+      const raw = snap.docs.map((d) => d.data() as EncryptedMessage);
+      const decoded = await Promise.all(
+        raw.map(async (m) => {
+          // Always pass empty string for customPassphrase so Admin checks strictly with default key
+          const res = await decryptMessageText(
+            m.ciphertext,
+            m.iv,
+            m.chatId,
+            thread.participantIds,
+            ''
+          );
+          return {
+            ...m,
+            plaintext: res.ok
+              ? res.text
+              : 'Protected by user custom passphrase — unreadable even to Admin',
+            decryptedOk: res.ok,
+          } satisfies AuditMessageView;
+        })
+      );
+      setAuditMessages(decoded);
+    } catch (err) {
+      const friendly = handleFirestoreError(
+        err,
+        OperationType.LIST,
+        `chats/${thread.chatId}/messages`
+      );
+      setAuditError(friendly);
+    } finally {
+      setAuditMessagesLoading(false);
     }
   };
 
@@ -190,13 +523,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setReports((prev) =>
         prev.map((r) => (r.id === report.id ? { ...r, status: nextStatus } : r))
       );
-      setNotice(
-        nextStatus === 'resolved'
-          ? 'Report marked as resolved.'
-          : 'Report reopened for review.'
-      );
+      setNotice({
+        text:
+          nextStatus === 'resolved'
+            ? 'Report marked as resolved.'
+            : 'Report reopened for review.',
+        tone: 'success',
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `reports/${report.id}`);
+      const friendly = handleFirestoreError(err, OperationType.UPDATE, `reports/${report.id}`);
+      setNotice({ text: friendly, tone: 'error' });
     } finally {
       setBusyId(null);
     }
@@ -208,11 +544,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setNotice(null);
     try {
       await sendEmailVerification(auth.currentUser);
-      setNotice(
-        `Verification link sent to ${auth.currentUser.email}. Click it in your inbox, then click "I’ve Verified — Refresh".`
-      );
+      setNotice({
+        text: `Verification link sent to ${auth.currentUser.email}. Click it in your inbox, then click "I’ve Verified — Refresh".`,
+        tone: 'success',
+      });
     } catch {
-      setNotice('Please wait a minute before requesting another verification email.');
+      setNotice({
+        text: 'Please wait a minute before requesting another verification email.',
+        tone: 'error',
+      });
     } finally {
       setVerifySending(false);
     }
@@ -221,8 +561,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const filteredUsers = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return users.filter((u) => {
-      if (statusFilter === 'active' && u.isBlocked) return false;
-      if (statusFilter === 'blocked' && !u.isBlocked) return false;
+      if (statusFilter === 'active' && (u.isBlocked || u.isDeleted)) return false;
+      if (statusFilter === 'banned' && (!u.isBlocked || u.isDeleted)) return false;
+      if (statusFilter === 'deleted' && !u.isDeleted) return false;
       if (!q) return true;
       return (
         u.displayName.toLowerCase().includes(q) ||
@@ -232,6 +573,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [users, searchTerm, statusFilter]);
 
+  const assignableUsers = useMemo(
+    () => users.filter((u) => !u.isDeleted && !u.isBlocked),
+    [users]
+  );
+
   const filteredReports = useMemo(() => {
     return reports.filter((r) => {
       if (reportFilter !== 'all' && r.status !== reportFilter) return false;
@@ -240,6 +586,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [reports, reportFilter]);
 
   const openReportsCount = reports.filter((r) => r.status === 'open').length;
+  const activeCount = users.filter((u) => !u.isBlocked && !u.isDeleted).length;
+  const bannedCount = users.filter((u) => u.isBlocked && !u.isDeleted).length;
+  const deletedCount = users.filter((u) => u.isDeleted).length;
 
   return (
     <div className="min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
@@ -249,8 +598,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={handleHeaderBack}
-              aria-label={activeTab === 'reports' ? 'Back to Users' : 'Back to Chats'}
-              title={activeTab === 'reports' ? 'Back to Users' : 'Back to Chats'}
+              aria-label={activeTab === 'moderation' ? 'Back to Users' : 'Back to Chats'}
+              title={activeTab === 'moderation' ? 'Back to Users' : 'Back to Chats'}
               className="inline-flex h-9 w-9 -ml-1 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
             >
               <ArrowLeft className="h-4 w-4" />
@@ -260,7 +609,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               /
             </span>
             <span className="hidden sm:inline text-sm font-medium text-slate-600 dark:text-slate-300 truncate">
-              {activeTab === 'reports' ? 'Admin Console · Reports' : 'Admin Console'}
+              {activeTab === 'moderation' ? 'Admin Console · Moderation' : 'Admin Console'}
             </span>
           </div>
 
@@ -299,11 +648,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               Firestore security rules protect the Admin Console by requiring a verified email for{' '}
               <strong className="text-slate-900 dark:text-white">{ADMIN_EMAIL}</strong>. Confirm the
-              verification link in your inbox to unlock user management and reports.
+              verification link in your inbox to unlock user management, Virtual ID controls, and
+              moderation audit.
             </p>
             {notice && (
-              <p className="mt-4 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                {notice}
+              <p
+                className={`mt-4 text-xs font-medium ${
+                  notice.tone === 'error'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                {notice.text}
               </p>
             )}
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
@@ -337,8 +693,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   System Overview
                 </h1>
                 <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-                  Manage registered accounts, 10-Digit NR Virtual IDs, and abuse reports. Private
-                  chat messages remain strictly end-to-end encrypted and hidden from this panel.
+                  Manage accounts, permanent 10-Digit NR Virtual IDs, and flagged-account
+                  moderation audits for {ADMIN_EMAIL}.
                 </p>
               </div>
               <button
@@ -354,11 +710,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             {notice && (
               <div
-                role="status"
-                className="flex items-center gap-2 rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-300"
+                role={notice.tone === 'error' ? 'alert' : 'status'}
+                className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+                  notice.tone === 'error'
+                    ? 'border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                    : 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                }`}
               >
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>{notice}</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  {notice.tone === 'error' ? (
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>{notice.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNotice(null)}
+                  aria-label="Dismiss notice"
+                  className="text-current/70 hover:text-current shrink-0"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
             )}
 
@@ -373,21 +747,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {loading ? '—' : users.length.toLocaleString()}
                 </p>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {users.filter((u) => !u.isBlocked).length} active ·{' '}
-                  {users.filter((u) => u.isBlocked).length} blocked
+                  {activeCount} active · {bannedCount} banned · {deletedCount} deleted
                 </p>
               </div>
 
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
                 <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
-                  <span className="text-xs font-medium">Claimed NR Virtual IDs</span>
+                  <span className="text-xs font-medium">Claimed / Locked Virtual IDs</span>
                   <Hash className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                 </div>
                 <p className="mt-3 font-display text-3xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
                   {loading ? '—' : claimedNumbersCount.toLocaleString()}
                 </p>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  App-only 10-digit IDs
+                  Permanent app-only 10-digit IDs
                 </p>
               </div>
 
@@ -405,7 +778,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {/* Section Tabs: Users | Reports */}
+            {/* Section Tabs: Users | Moderation / Reports */}
             <div className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
               <button
                 type="button"
@@ -421,15 +794,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('reports')}
+                onClick={() => setActiveTab('moderation')}
                 className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
-                  activeTab === 'reports'
+                  activeTab === 'moderation'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                 }`}
               >
                 <Flag className="h-3.5 w-3.5" />
-                <span>Reports · {openReportsCount}</span>
+                <span>Moderation / Reports · {openReportsCount}</span>
               </button>
             </div>
 
@@ -448,7 +821,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 self-start md:self-auto">
-                    {(['all', 'active', 'blocked'] as StatusFilter[]).map((f) => (
+                    {(['all', 'active', 'banned', 'deleted'] as StatusFilter[]).map((f) => (
                       <button
                         key={f}
                         type="button"
@@ -526,10 +899,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 {user.nrNumber ? formatNrNumber(user.nrNumber) : 'Unclaimed'}
                               </td>
                               <td className="px-5 py-3.5 whitespace-nowrap">
-                                {user.isBlocked ? (
+                                {user.isDeleted ? (
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    Deleted
+                                  </span>
+                                ) : user.isBlocked ? (
                                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400">
                                     <Ban className="h-3.5 w-3.5" />
-                                    Blocked
+                                    Banned
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
@@ -542,7 +920,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 {formatJoinDate(user.createdAt)}
                               </td>
                               <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-2">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => openManageIdModal(user)}
+                                    title="Reassign or lock a 10-Digit NR Virtual ID"
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                                  >
+                                    <KeyRound className="h-3 w-3" />
+                                    <span>Manage ID</span>
+                                  </button>
+
                                   {user.nrNumber && (
                                     <button
                                       type="button"
@@ -553,28 +942,63 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
                                     >
                                       <Unlink className="h-3 w-3" />
-                                      <span>Release</span>
+                                      <span>Reclaim</span>
                                     </button>
                                   )}
+
                                   {!isSelf ? (
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() =>
-                                        setConfirmAction({
-                                          type: user.isBlocked ? 'unblock' : 'block',
-                                          user,
-                                        })
-                                      }
-                                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                                        user.isBlocked
-                                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                          : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950'
-                                      }`}
-                                    >
-                                      <ShieldCheck className="h-3 w-3" />
-                                      <span>{user.isBlocked ? 'Unblock' : 'Block'}</span>
-                                    </button>
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          handleOpenAudit({
+                                            uid: user.uid,
+                                            name: user.displayName,
+                                            nrNumber: user.nrNumber,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                                      >
+                                        <Eye className="h-3 w-3" />
+                                        <span>Audit</span>
+                                      </button>
+
+                                      {!user.isDeleted && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() =>
+                                              setConfirmAction({
+                                                type: user.isBlocked ? 'unblock' : 'block',
+                                                user,
+                                              })
+                                            }
+                                            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                                              user.isBlocked
+                                                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                                : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950'
+                                            }`}
+                                          >
+                                            <ShieldCheck className="h-3 w-3" />
+                                            <span>{user.isBlocked ? 'Unban' : 'Ban'}</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() =>
+                                              setConfirmAction({ type: 'delete', user })
+                                            }
+                                            title="Delete profile & revoke access"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 transition-colors"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                            <span>Delete</span>
+                                          </button>
+                                        </>
+                                      )}
+                                    </>
                                   ) : (
                                     <span className="text-xs text-slate-400 px-2">Admin</span>
                                   )}
@@ -589,153 +1013,197 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </section>
             ) : (
-              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Abuse Reports
-                    </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Metadata only — private encrypted messages are never included in reports.
+              <div className="space-y-4">
+                {/* Honest Encryption vs. Flagged-Account Moderation Security Notice */}
+                <div className="rounded-2xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 p-4 sm:p-5 flex items-start gap-3">
+                  <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-xs leading-relaxed text-amber-950 dark:text-amber-100">
+                    <p className="font-semibold">
+                      Security & Moderation Disclosure (No False E2EE Claim)
                     </p>
-                  </div>
-                  <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 self-start sm:self-auto">
-                    {(['all', 'open', 'resolved'] as const).map((f) => (
-                      <button
-                        key={f}
-                        type="button"
-                        onClick={() => setReportFilter(f)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
-                          reportFilter === f
-                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                        }`}
-                      >
-                        {f}
-                      </button>
-                    ))}
+                    <p className="text-amber-900/90 dark:text-amber-200/90">
+                      Messages are stored as AES-GCM 256-bit ciphertext in Firestore. Chats using
+                      the <strong>default automatic participant key</strong> can be inspected by
+                      the verified administrator strictly for flagged-account moderation inside this
+                      panel. Chats protected with a user’s{' '}
+                      <strong>optional custom shared passphrase</strong> remain zero-knowledge and
+                      unreadable even to the administrator.
+                    </p>
                   </div>
                 </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                        <th className="px-5 py-3">Reported User</th>
-                        <th className="px-5 py-3">Reporter Virtual ID</th>
-                        <th className="px-5 py-3">Reason & Note</th>
-                        <th className="px-5 py-3">Status</th>
-                        <th className="px-5 py-3">Date</th>
-                        <th className="px-5 py-3 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-sm">
-                      {filteredReports.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={6}
-                            className="px-5 py-12 text-center text-sm text-slate-500 dark:text-slate-400"
-                          >
-                            No reports in this view.
-                          </td>
+                <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Admin Moderation / Reports
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Reports contain metadata only; use Inspect Threads to audit flagged
+                        accounts on demand.
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 self-start sm:self-auto">
+                      {(['all', 'open', 'resolved'] as const).map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setReportFilter(f)}
+                          className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
+                            reportFilter === f
+                              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                          }`}
+                        >
+                          {f}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                          <th className="px-5 py-3">Reported User</th>
+                          <th className="px-5 py-3">Reporter Virtual ID</th>
+                          <th className="px-5 py-3">Reason & Note</th>
+                          <th className="px-5 py-3">Status</th>
+                          <th className="px-5 py-3">Date</th>
+                          <th className="px-5 py-3 text-right">Actions</th>
                         </tr>
-                      ) : (
-                        filteredReports.map((report) => {
-                          const targetUser = users.find((u) => u.uid === report.reportedUid);
-                          const alreadyBlocked = Boolean(targetUser?.isBlocked);
-                          const isBusy = busyId === report.id || busyId === report.reportedUid;
-                          return (
-                            <tr
-                              key={report.id}
-                              className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors"
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-sm">
+                        {filteredReports.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={6}
+                              className="px-5 py-12 text-center text-sm text-slate-500 dark:text-slate-400"
                             >
-                              <td className="px-5 py-3.5 whitespace-nowrap">
-                                <p className="font-medium text-slate-900 dark:text-white text-sm">
-                                  {report.reportedName || targetUser?.displayName || 'NR User'}
-                                </p>
-                                <p className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                                  {formatNrNumber(report.reportedNrNumber)}
-                                </p>
-                              </td>
-                              <td className="px-5 py-3.5 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                                {formatNrNumber(report.reporterNrNumber)}
-                              </td>
-                              <td className="px-5 py-3.5 max-w-xs">
-                                <p className="text-xs font-semibold text-slate-900 dark:text-white">
-                                  {report.reason}
-                                </p>
-                                {report.note && (
-                                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 break-words">
-                                    {report.note}
+                              No reports in this view.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredReports.map((report) => {
+                            const targetUser = users.find((u) => u.uid === report.reportedUid);
+                            const alreadyBlocked = Boolean(targetUser?.isBlocked);
+                            const alreadyDeleted = Boolean(targetUser?.isDeleted);
+                            const isBusy = busyId === report.id || busyId === report.reportedUid;
+                            return (
+                              <tr
+                                key={report.id}
+                                className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors"
+                              >
+                                <td className="px-5 py-3.5 whitespace-nowrap">
+                                  <p className="font-medium text-slate-900 dark:text-white text-sm">
+                                    {report.reportedName || targetUser?.displayName || 'NR User'}
                                   </p>
-                                )}
-                              </td>
-                              <td className="px-5 py-3.5 whitespace-nowrap">
-                                {report.status === 'resolved' ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    Resolved
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400">
-                                    <Flag className="h-3.5 w-3.5" />
-                                    Open
-                                  </span>
-                                )}
-                              </td>
-                              <td className="px-5 py-3.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                                {formatJoinDate(report.createdAt)}
-                              </td>
-                              <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() =>
-                                      handleResolveReport(
-                                        report,
-                                        report.status === 'resolved' ? 'open' : 'resolved'
-                                      )
-                                    }
-                                    className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-                                  >
-                                    {report.status === 'resolved' ? 'Reopen' : 'Mark Resolved'}
-                                  </button>
-                                  {targetUser && !isAdminEmail(targetUser.email) && (
+                                  <p className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                                    {report.reportedNrNumber
+                                      ? formatNrNumber(report.reportedNrNumber)
+                                      : 'Reclaimed'}
+                                  </p>
+                                </td>
+                                <td className="px-5 py-3.5 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                  {formatNrNumber(report.reporterNrNumber)}
+                                </td>
+                                <td className="px-5 py-3.5 max-w-xs">
+                                  <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                                    {report.reason}
+                                  </p>
+                                  {report.note && (
+                                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 break-words">
+                                      {report.note}
+                                    </p>
+                                  )}
+                                </td>
+                                <td className="px-5 py-3.5 whitespace-nowrap">
+                                  {report.status === 'resolved' ? (
+                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      Resolved
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400">
+                                      <Flag className="h-3.5 w-3.5" />
+                                      Open
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-5 py-3.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                  {formatJoinDate(report.createdAt)}
+                                </td>
+                                <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleOpenAudit({
+                                          uid: report.reportedUid,
+                                          name:
+                                            report.reportedName ||
+                                            targetUser?.displayName ||
+                                            'NR User',
+                                          nrNumber: report.reportedNrNumber,
+                                          reason: report.reason,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                    >
+                                      <Eye className="h-3 w-3" />
+                                      <span>Inspect Threads</span>
+                                    </button>
                                     <button
                                       type="button"
                                       disabled={isBusy}
                                       onClick={() =>
-                                        setConfirmAction({
-                                          type: alreadyBlocked ? 'unblock' : 'block',
-                                          user: targetUser,
-                                        })
+                                        handleResolveReport(
+                                          report,
+                                          report.status === 'resolved' ? 'open' : 'resolved'
+                                        )
                                       }
-                                      className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
-                                        alreadyBlocked
-                                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                          : 'bg-rose-600 text-white hover:bg-rose-700'
-                                      }`}
+                                      className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                                     >
-                                      {alreadyBlocked ? 'Unblock' : 'Block User'}
+                                      {report.status === 'resolved' ? 'Reopen' : 'Resolve'}
                                     </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+                                    {targetUser &&
+                                      !isAdminEmail(targetUser.email) &&
+                                      !alreadyDeleted && (
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() =>
+                                            setConfirmAction({
+                                              type: alreadyBlocked ? 'unblock' : 'block',
+                                              user: targetUser,
+                                            })
+                                          }
+                                          className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                                            alreadyBlocked
+                                              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                              : 'bg-rose-600 text-white hover:bg-rose-700'
+                                          }`}
+                                        >
+                                          {alreadyBlocked ? 'Unban' : 'Ban User'}
+                                        </button>
+                                      )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              </div>
             )}
           </>
         )}
       </main>
 
-      {/* Confirmation Modal */}
+      {/* Confirm Ban / Unban / Reclaim / Delete Modal */}
       {confirmAction && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
@@ -743,20 +1211,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           aria-modal="true"
         >
           <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
-            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={requestConfirmBack}
+                aria-label="Go back"
+                className="inline-flex h-8 w-8 -ml-1.5 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 shrink-0"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </button>
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                {confirmAction.type === 'release'
+                  ? 'Reclaim NR Virtual ID?'
+                  : confirmAction.type === 'delete'
+                  ? 'Delete profile & revoke access?'
+                  : confirmAction.type === 'block'
+                  ? 'Ban this user?'
+                  : 'Unban this user?'}
+              </h2>
+            </div>
+            <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
               {confirmAction.type === 'release'
-                ? 'Release NR Virtual ID?'
-                : confirmAction.type === 'block'
-                ? 'Block this user?'
-                : 'Unblock this user?'}
-            </h2>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-              {confirmAction.type === 'release'
-                ? `This will unassign Virtual ID ${formatNrNumber(
+                ? `This releases Virtual ID ${formatNrNumber(
                     confirmAction.user.nrNumber
-                  )} from ${confirmAction.user.displayName} so they must claim a new one.`
+                  )} from ${confirmAction.user.displayName} and clears their assigned ID so you can reassign or lock it.`
+                : confirmAction.type === 'delete'
+                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be marked deleted, immediately signed out, blocked from all reads and writes, and their 10-Digit NR Virtual ID will be reclaimed.`
                 : confirmAction.type === 'block'
-                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be signed out and blocked from sending messages until unblocked.`
+                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be signed out immediately and blocked from reading or sending messages until unbanned.`
                 : `${confirmAction.user.displayName} will be able to sign in and send messages again.`}
             </p>
             <div className="mt-6 flex items-center justify-end gap-2.5">
@@ -771,7 +1253,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={() => {
                   if (confirmAction.type === 'release') {
-                    handleReleaseNumber(confirmAction.user);
+                    handleReclaimNumber(confirmAction.user);
+                  } else if (confirmAction.type === 'delete') {
+                    handleDeleteUser(confirmAction.user);
                   } else {
                     handleToggleBlock(confirmAction.user, confirmAction.type === 'block');
                   }
@@ -783,11 +1267,327 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 }`}
               >
                 {confirmAction.type === 'release'
-                  ? 'Release ID'
+                  ? 'Reclaim ID'
+                  : confirmAction.type === 'delete'
+                  ? 'Delete & Revoke'
                   : confirmAction.type === 'block'
-                  ? 'Block User'
-                  : 'Unblock User'}
+                  ? 'Ban User'
+                  : 'Unban User'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manage / Reserve / Reassign Virtual ID Modal */}
+      {manageIdUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={requestManageIdBack}
+                  aria-label="Go back"
+                  className="inline-flex h-9 w-9 -ml-1.5 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 shrink-0"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                    Manage NR Virtual ID
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {manageIdUser.displayName} ·{' '}
+                    {manageIdUser.nrNumber ? formatNrNumber(manageIdUser.nrNumber) : 'Unclaimed'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={requestManageIdBack}
+                aria-label="Close"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitManageId} className="mt-5 space-y-4">
+              <div className="inline-flex w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1">
+                <button
+                  type="button"
+                  onClick={() => setManageIdMode('reassign')}
+                  className={`flex-1 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                    manageIdMode === 'reassign'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                  }`}
+                >
+                  Reassign to User
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManageIdMode('reserve')}
+                  className={`flex-1 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                    manageIdMode === 'reserve'
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-amber-400'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                  }`}
+                >
+                  Reserve / Lock ID
+                </button>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="admin-virtual-id"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                >
+                  10-Digit NR Virtual ID
+                </label>
+                <input
+                  id="admin-virtual-id"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={12}
+                  value={manageIdInput}
+                  onChange={(e) => {
+                    setManageIdInput(normalizeNrNumber(e.target.value));
+                    setManageIdError(null);
+                  }}
+                  placeholder="9876543210"
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 font-mono text-sm tracking-wider tabular-nums text-slate-900 dark:text-white focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                />
+              </div>
+
+              {manageIdMode === 'reassign' ? (
+                <div>
+                  <label
+                    htmlFor="admin-reassign-target"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Assign to active account
+                  </label>
+                  <select
+                    id="admin-reassign-target"
+                    value={manageIdTargetUid}
+                    onChange={(e) => setManageIdTargetUid(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  >
+                    <option value="">Select a user...</option>
+                    {assignableUsers.map((u) => (
+                      <option key={u.uid} value={u.uid}>
+                        {u.displayName} ({u.email})
+                        {u.nrNumber ? ` · ${formatNrNumber(u.nrNumber)}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Atomically frees any previous holder of this ID and any old ID on the target
+                    account.
+                  </p>
+                </div>
+              ) : (
+                <p className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+                  Locking this ID marks it <span className="font-mono font-semibold">isReserved: true</span> so normal users cannot claim or message it.
+                </p>
+              )}
+
+              {manageIdError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{manageIdError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={requestManageIdBack}
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={manageIdBusy}
+                  className={`rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 transition-colors ${
+                    manageIdMode === 'reserve'
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-emerald-600 hover:bg-emerald-700'
+                  }`}
+                >
+                  {manageIdBusy
+                    ? 'Saving...'
+                    : manageIdMode === 'reserve'
+                    ? 'Lock / Reserve ID'
+                    : 'Reassign ID'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Flagged-Account Moderation Audit Drawer / Modal */}
+      {auditTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-3 sm:p-5 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-3xl h-[86vh] rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={selectedAuditThread ? requestAuditThreadBack : requestAuditBack}
+                  aria-label={selectedAuditThread ? 'Back to thread list' : 'Close audit view'}
+                  className="inline-flex h-9 w-9 -ml-1.5 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 shrink-0"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+                <div className="min-w-0">
+                  <h2 className="font-display text-base font-bold text-slate-900 dark:text-white truncate">
+                    {selectedAuditThread
+                      ? 'Thread Moderation Audit (Read-Only)'
+                      : `Flagged Account Audit · ${auditTarget.name}`}
+                  </h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono tabular-nums">
+                    {auditTarget.nrNumber ? formatNrNumber(auditTarget.nrNumber) : auditTarget.uid}
+                    {auditTarget.reason ? ` · Reason: ${auditTarget.reason}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeAuditModal}
+                aria-label="Close audit modal"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="px-4 sm:px-6 py-2.5 bg-amber-50/80 dark:bg-amber-950/30 border-b border-amber-200/80 dark:border-amber-900/60 text-[11px] text-amber-900 dark:text-amber-200 shrink-0">
+              Read-only moderation view. Default-key AES-GCM messages are decoded strictly for
+              safety review; custom-passphrase messages cannot be read by Admin.
+            </div>
+
+            <div className="flex-1 overflow-y-auto nr-scroll p-4 sm:p-6">
+              {auditError && (
+                <div
+                  role="alert"
+                  className="mb-4 flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{auditError}</span>
+                </div>
+              )}
+
+              {!selectedAuditThread ? (
+                auditThreadsLoading ? (
+                  <div className="py-12 flex justify-center">
+                    <span className="h-6 w-6 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
+                  </div>
+                ) : auditThreads.length === 0 ? (
+                  <div className="py-14 text-center text-sm text-slate-500 dark:text-slate-400">
+                    No chat threads found for this account.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {auditThreads.map((thread) => {
+                      const peerUid =
+                        thread.participantIds.find((id) => id !== auditTarget.uid) ??
+                        auditTarget.uid;
+                      const peerName = thread.participantNames?.[peerUid] || 'NR User';
+                      const peerNum = thread.participantNumbers?.[peerUid] || '';
+                      const hasBlock = (thread.blockedBy?.length ?? 0) > 0;
+                      return (
+                        <button
+                          key={thread.chatId}
+                          type="button"
+                          onClick={() => handleSelectAuditThread(thread)}
+                          className="w-full text-left flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 px-4 py-3.5 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                              {auditTarget.name} ↔ {peerName}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              Peer ID: {peerNum ? formatNrNumber(peerNum) : peerUid.slice(0, 8)}
+                              {hasBlock ? ' · Block active' : ''}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {formatChatListTime(thread.lastMessageAt)}
+                            </p>
+                            <p className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                              Inspect →
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )
+              ) : auditMessagesLoading ? (
+                <div className="py-12 flex justify-center">
+                  <span className="h-6 w-6 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
+                </div>
+              ) : auditMessages.length === 0 ? (
+                <div className="py-14 text-center text-sm text-slate-500 dark:text-slate-400">
+                  This conversation has no messages yet.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {auditMessages.map((msg) => {
+                    const fromFlagged = msg.senderId === auditTarget.uid;
+                    const senderName =
+                      selectedAuditThread.participantNames?.[msg.senderId] ||
+                      (fromFlagged ? auditTarget.name : 'Peer');
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`rounded-xl border px-4 py-3 ${
+                          fromFlagged
+                            ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {senderName}
+                            {fromFlagged ? ' · Flagged Account' : ''}
+                          </span>
+                          <span className="tabular-nums">
+                            {formatMessageTime(msg.createdAt)} · {formatJoinDate(msg.createdAt)}
+                          </span>
+                        </div>
+                        <p
+                          className={`mt-1.5 text-sm whitespace-pre-wrap break-words ${
+                            msg.decryptedOk
+                              ? 'text-slate-900 dark:text-slate-100'
+                              : 'italic text-slate-500 dark:text-slate-400 flex items-center gap-1.5'
+                          }`}
+                        >
+                          {!msg.decryptedOk && <Lock className="h-3.5 w-3.5 shrink-0" />}
+                          <span>{msg.plaintext}</span>
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>

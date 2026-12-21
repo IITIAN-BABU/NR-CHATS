@@ -26,11 +26,84 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+export type AppErrorCode =
+  | 'banned'
+  | 'deleted'
+  | 'number-already-claimed'
+  | 'number-reserved'
+  | 'permission-denied'
+  | 'offline'
+  | 'unknown';
+
+export function classifyError(error: unknown): AppErrorCode {
+  const code = String((error as { code?: string })?.code ?? '').toLowerCase();
+  const msg = (error instanceof Error ? error.message : String(error ?? '')).toLowerCase();
+
+  if (msg.includes('account-deleted') || msg.includes('has been deleted') || msg.includes('revoked')) {
+    return 'deleted';
+  }
+  if (msg.includes('banned') || msg.includes('blocked by the admin') || msg.includes('suspended')) {
+    return 'banned';
+  }
+  if (msg.includes('reserved by the admin')) {
+    return 'number-reserved';
+  }
+  if (
+    msg.includes('number-already-claimed') ||
+    msg.includes('already claimed') ||
+    msg.includes('just claimed') ||
+    code.includes('already-exists')
+  ) {
+    return 'number-already-claimed';
+  }
+  if (
+    code.includes('permission-denied') ||
+    msg.includes('permission-denied') ||
+    msg.includes('missing or insufficient permissions')
+  ) {
+    return 'permission-denied';
+  }
+  if (
+    code.includes('unavailable') ||
+    msg.includes('client is offline') ||
+    msg.includes('network-request-failed')
+  ) {
+    return 'offline';
+  }
+  return 'unknown';
+}
+
+export function getFriendlyFirestoreError(
+  error: unknown,
+  fallback = 'Something went wrong. Please try again.'
+): string {
+  const kind = classifyError(error);
+  switch (kind) {
+    case 'deleted':
+      return 'This account has been deleted and access has been revoked by the administrator.';
+    case 'banned':
+      return 'Your account has been banned by the administrator. You cannot send or read messages.';
+    case 'number-reserved':
+      return 'This 10-Digit NR Virtual ID is reserved by the administrator and cannot be claimed.';
+    case 'number-already-claimed':
+      return 'That 10-Digit NR Virtual ID is already claimed by another user. Please choose a different ID.';
+    case 'permission-denied':
+      return 'Permission denied. Your account may be banned, unverified, or restricted from performing this action.';
+    case 'offline':
+      return 'Connection unavailable. Please check your internet connection and try again.';
+    default:
+      if (error instanceof Error && error.message && !error.message.startsWith('{')) {
+        return error.message;
+      }
+      return fallback;
+  }
+}
+
+export function logFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
+): FirestoreErrorInfo {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -48,8 +121,17 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('NR CHATS Firestore Error:', JSON.stringify(errInfo));
+  return errInfo;
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): string {
+  logFirestoreError(error, operationType, path);
+  return getFriendlyFirestoreError(error);
 }
 
 export function getFriendlyAuthError(error: unknown): string {
@@ -58,7 +140,7 @@ export function getFriendlyAuthError(error: unknown): string {
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/user-disabled':
-      return 'This account has been disabled.';
+      return 'This account has been disabled or banned by the administrator.';
     case 'auth/user-not-found':
     case 'auth/wrong-password':
     case 'auth/invalid-credential':
