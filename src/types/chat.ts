@@ -50,11 +50,13 @@ export interface ChatThread {
   lastMessageCiphertext: string;
   lastMessageIv: string;
   lastMessage?: string;
+  lastSenderId?: string;
   lastMessageSenderId: string;
   lastMessageAt: Timestamp | null;
   unreadCounts: Record<string, number>;
   blockedBy?: string[];
   hiddenFor?: string[];
+  clearedAt?: Record<string, Timestamp | null>;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

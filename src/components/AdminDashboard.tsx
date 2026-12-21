@@ -502,6 +502,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       await batch.commit();
 
+      // Wipe stale parent chats/{chatId} documents belonging to the deleted user (messages remain immutable)
+      let deletedChatsCount = 0;
+      try {
+        const userChatsSnap = await getDocs(
+          query(collection(db, 'chats'), where('participantIds', 'array-contains', target.uid))
+        );
+        if (!userChatsSnap.empty) {
+          const chatDocs = userChatsSnap.docs;
+          for (let i = 0; i < chatDocs.length; i += 400) {
+            const chatBatch = writeBatch(db);
+            chatDocs.slice(i, i + 400).forEach((d) => chatBatch.delete(d.ref));
+            await chatBatch.commit();
+          }
+          deletedChatsCount = chatDocs.length;
+        }
+      } catch (chatCleanupErr) {
+        console.warn(
+          '[NR CHATS] Skipping chat doc cleanup (check published Firestore rules for chats delete):',
+          chatCleanupErr
+        );
+      }
+
       // Immediately remove from React state before/alongside the live onSnapshot update
       setUsers((prev) => prev.filter((u) => u.uid !== target.uid));
       if (deletedNumberDoc) {
@@ -512,13 +534,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       let clearedText = '';
+      if (deletedChatsCount > 0) {
+        clearedText += ` and removed ${deletedChatsCount} chat ${
+          deletedChatsCount === 1 ? 'thread' : 'threads'
+        }`;
+      }
       if (clearRelated) {
         const relatedReports = reports.filter(
           (r) => r.reportedUid === target.uid || r.reporterUid === target.uid
         );
         if (relatedReports.length > 0) {
           await clearReportsForIds(relatedReports);
-          clearedText = ` and cleared ${relatedReports.length} related report${
+          clearedText += ` and cleared ${relatedReports.length} related report${
             relatedReports.length === 1 ? '' : 's'
           }`;
         }

@@ -7,7 +7,6 @@ import {
   deleteField,
   doc,
   getDoc,
-  limit,
   onSnapshot,
   orderBy,
   query,
@@ -216,6 +215,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     Map<string, { chatId: string; view: DecryptedMessageView; localOrderMs: number }>
   >(new Map());
   const activeThreadRef = useRef<DecryptedChatThread | null>(null);
+  const peerProfileCacheRef = useRef<
+    Map<
+      string,
+      { displayName: string; nrNumber: string; exists: boolean; checkedAt: number }
+    >
+  >(new Map());
+  const usersReadDeniedRef = useRef<boolean>(false);
+  const clearedAtByChatRef = useRef<Map<string, number>>(new Map());
 
   // Track whether this browser tab / PWA window is currently visible
   const [isTabActive, setIsTabActive] = useState<boolean>(() =>
@@ -379,9 +386,123 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const uid = profile.uid;
     const chatsQuery = query(
       collection(db, 'chats'),
-      where('participantIds', 'array-contains', uid),
-      limit(50)
+      where('participantIds', 'array-contains', uid)
     );
+
+    const getMillisSafe = (ts?: { toMillis?: () => number } | null): number =>
+      typeof ts?.toMillis === 'function' ? ts.toMillis() : 0;
+
+    const PEER_CACHE_TTL_MS = 60_000;
+
+    const resolveLivePeerProfile = async (
+      peerUid: string,
+      fallbackName: string,
+      fallbackNumber: string
+    ): Promise<{ exists: boolean; displayName: string; nrNumber: string }> => {
+      const now = Date.now();
+      const cached = peerProfileCacheRef.current.get(peerUid);
+      const ttlMs = cached?.exists === false ? 15_000 : PEER_CACHE_TTL_MS;
+      if (cached && now - cached.checkedAt < ttlMs) {
+        return {
+          exists: cached.exists,
+          displayName: cached.displayName || fallbackName,
+          nrNumber: cached.nrNumber || fallbackNumber,
+        };
+      }
+
+      const cleanFallbackNr = normalizeNrNumber(fallbackNumber);
+
+      // Primary lookup: users/{peerUid} (works when Admin or when rules allow cross-user reads)
+      if (!usersReadDeniedRef.current || isAdmin) {
+        try {
+          const userSnap = await getDoc(doc(db, 'users', peerUid));
+          if (!userSnap.exists()) {
+            peerProfileCacheRef.current.set(peerUid, {
+              exists: false,
+              displayName: fallbackName,
+              nrNumber: cleanFallbackNr,
+              checkedAt: now,
+            });
+            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
+          }
+          const userData = userSnap.data() as {
+            displayName?: string;
+            name?: string;
+            nrNumber?: string;
+            isDeleted?: boolean;
+            status?: string;
+          };
+          if (userData.isDeleted === true || userData.status === 'deleted') {
+            peerProfileCacheRef.current.set(peerUid, {
+              exists: false,
+              displayName: fallbackName,
+              nrNumber: cleanFallbackNr,
+              checkedAt: now,
+            });
+            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
+          }
+          const resolvedName = (userData.displayName || userData.name || fallbackName || 'NR User').trim();
+          const resolvedNr = normalizeNrNumber(userData.nrNumber || cleanFallbackNr);
+          peerProfileCacheRef.current.set(peerUid, {
+            exists: true,
+            displayName: resolvedName,
+            nrNumber: resolvedNr,
+            checkedAt: now,
+          });
+          return { exists: true, displayName: resolvedName, nrNumber: resolvedNr };
+        } catch (err) {
+          const code = String((err as { code?: string })?.code ?? '').toLowerCase();
+          if (code.includes('permission-denied')) {
+            usersReadDeniedRef.current = true;
+          } else {
+            // Network/transient error: keep existing row visible with fallback data
+            return { exists: true, displayName: fallbackName || 'NR User', nrNumber: cleanFallbackNr };
+          }
+        }
+      }
+
+      // Fallback lookup for normal users when users/{peerUid} is private: verify via numbers/{nrNumber}
+      if (isValidTenDigitNumber(cleanFallbackNr)) {
+        try {
+          const numSnap = await getDoc(doc(db, 'numbers', cleanFallbackNr));
+          if (!numSnap.exists()) {
+            peerProfileCacheRef.current.set(peerUid, {
+              exists: false,
+              displayName: fallbackName,
+              nrNumber: cleanFallbackNr,
+              checkedAt: now,
+            });
+            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
+          }
+          const numData = numSnap.data() as NumberClaim;
+          if (
+            numData.isReserved === true ||
+            (isValidAuthUid(numData.ownerUid) && numData.ownerUid !== peerUid)
+          ) {
+            peerProfileCacheRef.current.set(peerUid, {
+              exists: false,
+              displayName: fallbackName,
+              nrNumber: cleanFallbackNr,
+              checkedAt: now,
+            });
+            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
+          }
+          const resolvedName = (numData.displayName || fallbackName || 'NR User').trim();
+          peerProfileCacheRef.current.set(peerUid, {
+            exists: true,
+            displayName: resolvedName,
+            nrNumber: cleanFallbackNr,
+            checkedAt: now,
+          });
+          return { exists: true, displayName: resolvedName, nrNumber: cleanFallbackNr };
+        } catch {
+          // Transient or permission error: never falsely hide active conversation
+          return { exists: true, displayName: fallbackName || 'NR User', nrNumber: cleanFallbackNr };
+        }
+      }
+
+      return { exists: true, displayName: fallbackName || 'NR User', nrNumber: cleanFallbackNr };
+    };
 
     const unsubscribe = onSnapshot(
       chatsQuery,
@@ -390,7 +511,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           await Promise.all(
             snapshot.docs.map(async (docSnap) => {
               const thread = docSnap.data() as ChatThread;
-              const peerUid = resolvePeerUid(uid, thread, docSnap.id);
+              const rawPeerUid = Array.isArray(thread.participantIds)
+                ? thread.participantIds.find((id) => id !== uid)
+                : undefined;
+              const peerUid =
+                (rawPeerUid && isValidAuthUid(rawPeerUid) ? rawPeerUid : null) ||
+                resolvePeerUid(uid, thread, docSnap.id);
               if (!peerUid) {
                 console.warn(
                   '[NR CHATS] Skipping thread without a valid peer Auth UID:',
@@ -401,7 +527,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }
               const sortedIds = [uid, peerUid].sort();
               const resolvedChatId = getChatId(uid, peerUid);
-              // Hide conversations the user removed, unless currently opened
+              // Filter out only chats where hiddenFor includes currentUser.uid (unless currently opened)
               if (
                 Array.isArray(thread.hiddenFor) &&
                 thread.hiddenFor.includes(uid) &&
@@ -409,8 +535,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               ) {
                 return null;
               }
-              const peerName = thread.participantNames?.[peerUid] || 'NR User';
-              const peerNumber = thread.participantNumbers?.[peerUid] || '';
+
+              const fallbackName = thread.participantNames?.[peerUid] || 'NR User';
+              const fallbackNumber = thread.participantNumbers?.[peerUid] || '';
+              const livePeer = await resolveLivePeerProfile(
+                peerUid,
+                fallbackName,
+                fallbackNumber
+              );
+              // Hide stale rows immediately if the peer account was permanently deleted by Admin
+              if (!livePeer.exists) {
+                return null;
+              }
+
+              const peerName = livePeer.displayName || fallbackName || 'NR User';
+              const peerNumber = livePeer.nrNumber || fallbackNumber;
               const isLocked = Boolean(lockedChatsMap[resolvedChatId]);
               const blockedBy = thread.blockedBy ?? [];
               const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
@@ -418,6 +557,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
               const previewResult = isLocked
                 ? { text: 'Locked chat', ok: true }
+                : thread.lastMessage
+                ? { text: thread.lastMessage, ok: true }
                 : thread.lastMessageCiphertext
                 ? await decryptMessageText(
                     thread.lastMessageCiphertext,
@@ -425,9 +566,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     resolvedChatId,
                     sortedIds
                   )
-                : thread.lastMessage
-                ? { text: thread.lastMessage, ok: true }
                 : { text: 'No messages yet', ok: true };
+
+              const clearedMs = getMillisSafe(thread.clearedAt?.[uid]);
+              if (clearedMs > 0) {
+                clearedAtByChatRef.current.set(resolvedChatId, clearedMs);
+              } else {
+                clearedAtByChatRef.current.delete(resolvedChatId);
+              }
 
               return {
                 isCanonicalDoc: docSnap.id === resolvedChatId,
@@ -438,6 +584,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   peerUid,
                   peerName,
                   peerNumber,
+                  lastMessageSenderId: thread.lastSenderId || thread.lastMessageSenderId || '',
                   lastMessagePreview: previewResult.text,
                   lastMessageOk: previewResult.ok,
                   unreadCount: Number(thread.unreadCounts?.[uid] ?? 0),
@@ -452,7 +599,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           (item): item is { isCanonicalDoc: boolean; thread: DecryptedChatThread } => item !== null
         );
 
-        // Deduplicate by resolvedChatId, preferring the canonical docId or newer lastMessageAt
+        // Deduplicate by resolvedChatId, preferring the canonical docId or newer updatedAt/lastMessageAt
         const dedupedMap = new Map<string, { isCanonicalDoc: boolean; thread: DecryptedChatThread }>();
         for (const entry of mappedList) {
           const existing = dedupedMap.get(entry.thread.chatId);
@@ -460,8 +607,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             dedupedMap.set(entry.thread.chatId, entry);
             continue;
           }
-          const existingTime = existing.thread.lastMessageAt?.toMillis() ?? 0;
-          const nextTime = entry.thread.lastMessageAt?.toMillis() ?? 0;
+          const existingTime =
+            getMillisSafe(existing.thread.updatedAt) || getMillisSafe(existing.thread.lastMessageAt);
+          const nextTime =
+            getMillisSafe(entry.thread.updatedAt) || getMillisSafe(entry.thread.lastMessageAt);
           if (
             (entry.isCanonicalDoc && !existing.isCanonicalDoc) ||
             (entry.isCanonicalDoc === existing.isCanonicalDoc && nextTime > existingTime)
@@ -470,10 +619,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
         }
 
+        // Sort client-side by updatedAt descending (safely handling pending/null timestamps)
         const decryptedList = Array.from(dedupedMap.values()).map((e) => e.thread);
         decryptedList.sort((a, b) => {
-          const timeA = a.lastMessageAt?.toMillis() ?? 0;
-          const timeB = b.lastMessageAt?.toMillis() ?? 0;
+          const timeA = getMillisSafe(a.updatedAt) || getMillisSafe(a.lastMessageAt);
+          const timeB = getMillisSafe(b.updatedAt) || getMillisSafe(b.lastMessageAt);
           return timeB - timeA;
         });
         setThreads(decryptedList);
@@ -482,12 +632,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         // Trigger sound & browser/PWA pop-up only for new incoming unmuted messages after initial load
         if (hasLoadedChatsOnceRef.current && notificationEnabledRef.current) {
           for (const thread of decryptedList) {
-            const currentTs = thread.lastMessageAt?.toMillis() ?? 0;
+            const currentTs =
+              getMillisSafe(thread.lastMessageAt) || getMillisSafe(thread.updatedAt);
             const prevTs = prevThreadTimestampsRef.current.get(thread.chatId) ?? 0;
+            const senderUid = thread.lastSenderId || thread.lastMessageSenderId;
             const isNewIncoming =
-              currentTs > prevTs &&
-              Boolean(thread.lastMessageSenderId) &&
-              thread.lastMessageSenderId !== uid;
+              currentTs > prevTs && Boolean(senderUid) && senderUid !== uid;
             const isMuted = Boolean(mutedChatsRef.current[thread.chatId]);
             const viewingSameThread =
               activeChatIdRef.current === thread.chatId && document.visibilityState === 'visible';
@@ -519,7 +669,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
         const nextTimestamps = new Map<string, number>();
         for (const thread of decryptedList) {
-          nextTimestamps.set(thread.chatId, thread.lastMessageAt?.toMillis() ?? 0);
+          nextTimestamps.set(
+            thread.chatId,
+            getMillisSafe(thread.lastMessageAt) || getMillisSafe(thread.updatedAt)
+          );
         }
         prevThreadTimestampsRef.current = nextTimestamps;
         hasLoadedChatsOnceRef.current = true;
@@ -703,10 +856,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         }
 
         const merged = Array.from(mergedById.values());
+        // Respect clearedAt[currentUser.uid] when filtering saved history (keep pending/new messages)
+        const clearedAtMs = clearedAtByChatRef.current.get(activeChatId) ?? 0;
+        const visibleMerged =
+          clearedAtMs > 0
+            ? merged.filter((entry) => {
+                const serverMs =
+                  typeof entry.view.createdAt?.toMillis === 'function'
+                    ? entry.view.createdAt.toMillis()
+                    : null;
+                return serverMs === null || serverMs >= clearedAtMs;
+              })
+            : merged;
         // Sort safely on the client using createdAt?.toMillis?.() ?? Date.now()
-        merged.sort((a, b) => a.orderMs - b.orderMs);
+        visibleMerged.sort((a, b) => a.orderMs - b.orderMs);
 
-        setMessages(merged.map((entry) => entry.view));
+        setMessages(visibleMerged.map((entry) => entry.view));
         setMessagesLoading(false);
       },
       (error) => {
@@ -1485,23 +1650,59 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
 
           // Secondary metadata/preview/unhide update — isolated so failures never roll back the sent message
-          const previewSnippet = text.length > 80 ? `${text.slice(0, 80)}…` : text;
+          const trimmedText = text.trim();
+          const peerNameForDoc =
+            targetThread.participantNames?.[peerUid] || targetThread.peerName || 'NR User';
+          const peerNumberForDoc =
+            targetThread.participantNumbers?.[peerUid] || targetThread.peerNumber || '';
+          const previewBase = {
+            participantIds: sortedIds,
+            participants: sortedIds,
+            participantNames: {
+              [myUid]: profile.displayName,
+              [peerUid]: peerNameForDoc,
+            },
+            participantNumbers: {
+              [myUid]: profile.nrNumber,
+              [peerUid]: peerNumberForDoc,
+            },
+            lastMessage: trimmedText,
+            lastMessageSenderId: myUid,
+            lastMessageAt: serverTimestamp(),
+            hiddenFor: arrayRemove(myUid, peerUid),
+            updatedAt: serverTimestamp(),
+          };
           try {
             await setDoc(
               chatRef,
               {
-                participantIds: sortedIds,
-                participants: sortedIds,
-                lastMessage: previewSnippet,
-                lastMessageSenderId: myUid,
-                lastMessageAt: serverTimestamp(),
-                hiddenFor: arrayRemove(myUid, peerUid),
-                updatedAt: serverTimestamp(),
+                ...previewBase,
+                lastSenderId: myUid,
               },
               { merge: true }
             );
           } catch {
-            // Ignore secondary preview/unhide failures
+            try {
+              await setDoc(chatRef, previewBase, { merge: true });
+            } catch {
+              try {
+                await setDoc(
+                  chatRef,
+                  {
+                    participantIds: sortedIds,
+                    participants: sortedIds,
+                    lastMessage: trimmedText,
+                    lastMessageSenderId: myUid,
+                    lastMessageAt: serverTimestamp(),
+                    hiddenFor: arrayRemove(myUid, peerUid),
+                    updatedAt: serverTimestamp(),
+                  },
+                  { merge: true }
+                );
+              } catch {
+                // Ignore secondary preview/unhide failures
+              }
+            }
           }
         } catch (err) {
           console.error('Failed to send message:', err);
@@ -1529,9 +1730,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     );
   }, [threads, searchTerm, searchCleanNr]);
 
+  const activeClearedAtMs =
+    typeof activeThread?.clearedAt?.[profile.uid]?.toMillis === 'function'
+      ? activeThread.clearedAt[profile.uid]!.toMillis()
+      : 0;
+
   const messageGroups = useMemo(() => {
     const groups: { label: string; items: DecryptedMessageView[] }[] = [];
     for (const msg of messages) {
+      if (activeClearedAtMs > 0) {
+        const msgMs = typeof msg.createdAt?.toMillis === 'function' ? msg.createdAt.toMillis() : null;
+        if (msgMs !== null && msgMs < activeClearedAtMs) continue;
+      }
       const label = formatDayDivider(msg.createdAt);
       const last = groups[groups.length - 1];
       if (!last || last.label !== label) {
@@ -1541,7 +1751,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }
     }
     return groups;
-  }, [messages]);
+  }, [messages, activeClearedAtMs]);
 
   const isForcedMobile = viewportMode === 'mobile';
   const isForcedDesktop = viewportMode === 'desktop';
@@ -1819,9 +2029,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                 : 'text-slate-400 dark:text-slate-500'
                             }`}
                           >
-                            {formatChatListTime(thread.lastMessageAt)}
+                            {formatChatListTime(thread.updatedAt ?? thread.lastMessageAt)}
                           </span>
                         </div>
+                        {thread.peerNumber && (
+                          <p className="text-[11px] font-mono tracking-tight text-slate-400 dark:text-slate-500 truncate">
+                            {formatNrNumber(thread.peerNumber)}
+                          </p>
+                        )}
                         <div className="mt-0.5 flex items-center justify-between gap-2">
                           <p className="text-xs text-slate-500 dark:text-slate-400 truncate flex items-center gap-1">
                             {thread.isLocked ? (
