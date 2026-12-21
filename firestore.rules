@@ -32,11 +32,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Strict verified-email Admin gate prevents email spoofing
+    // Admin gate scoped to exact admin email (not blocked on email_verified)
     function isAdmin() {
       return isSignedIn()
-        && request.auth.token.email == adminEmail()
-        && request.auth.token.email_verified == true;
+        && request.auth.token.email == adminEmail();
     }
 
     function isValidId(id) {
@@ -57,6 +56,8 @@ service cloud.firestore {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false
+        && (!('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'banned')
         && (!('isDeleted' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
             || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isDeleted == false);
     }
@@ -71,7 +72,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'nrNumber',
-          'isBlocked', 'isDeleted', 'deletedAt', 'role',
+          'isBlocked', 'status', 'isDeleted', 'deletedAt', 'role',
           'blockedUsers', 'lockedChats', 'notificationEnabled', 'mutedChats',
           'createdAt', 'updatedAt'
         ])
@@ -89,6 +90,7 @@ service cloud.firestore {
         && data.nrNumber.size() <= 10
         && data.nrNumber.matches('^([0-9]{10})?$')
         && data.isBlocked is bool
+        && (!('status' in data) || data.status is string)
         && (!('isDeleted' in data) || data.isDeleted is bool)
         && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp)
         && data.role is string
@@ -364,7 +366,7 @@ service cloud.firestore {
     match /chats/{chatId} {
       allow get: if isValidId(chatId)
         && isSignedIn()
-        && (isAdmin() || (isActiveUser() && request.auth.uid in existing().participantIds));
+        && (isAdmin() || (isActiveUser() && (resource == null || request.auth.uid in existing().participantIds)));
 
       allow list: if isAdmin()
         || (isActiveUser() && request.auth.uid in resource.data.participantIds);

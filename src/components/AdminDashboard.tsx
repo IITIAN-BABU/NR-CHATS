@@ -212,24 +212,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   const loadChatsCount = useCallback(async () => {
-    if (!emailVerified) return;
     try {
       const chatsCountSnap = await getCountFromServer(collection(db, 'chats'));
       setChatThreadsCount(chatsCountSnap.data().count);
     } catch (err) {
       console.warn('[NR CHATS] Admin chats count refresh skipped:', err);
     }
-  }, [emailVerified]);
+  }, []);
 
-  const loadAdminData = useCallback(
-    async (isManual = false) => {
-      if (!emailVerified) {
-        setLoading(false);
-        return;
-      }
-      if (isManual) setRefreshing(true);
-      else setLoading(true);
-      setNotice(null);
+  const loadAdminData = useCallback(async (isManual = false) => {
+    if (isManual) setRefreshing(true);
+    else setLoading(true);
+    setNotice(null);
 
       try {
         const [usersSnap, numbersCountSnap, chatsCountSnap, reportsSnap] = await Promise.all([
@@ -260,17 +254,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setLoading(false);
         setRefreshing(false);
       }
-    },
-    [emailVerified]
-  );
+    }, []);
 
   // Live Firestore listeners so deletions, bans, Virtual ID changes, and reports sync immediately
   useEffect(() => {
-    if (!emailVerified) {
-      setLoading(false);
-      return;
-    }
-
     setLoading(true);
     setNotice(null);
     loadChatsCount();
@@ -327,7 +314,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       unsubReports();
       unsubNumbers();
     };
-  }, [emailVerified, loadChatsCount]);
+  }, [loadChatsCount]);
 
   const handleToggleBlock = async (target: UserProfile, nextBlocked: boolean) => {
     setBusyId(target.uid);
@@ -855,40 +842,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </header>
 
       <main className="flex-1 w-full max-w-7xl mx-auto px-5 sm:px-8 py-8 space-y-8">
-        {!emailVerified ? (
-          <div className="mx-auto max-w-lg rounded-2xl border border-amber-200 dark:border-amber-900/70 bg-white dark:bg-slate-900 p-8 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400">
-              <MailCheck className="h-6 w-6" />
+        {!emailVerified && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+            <div className="flex items-start gap-2.5">
+              <MailCheck className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <span>
+                Admin email <strong>{ADMIN_EMAIL}</strong> is not verified yet. Admin access is
+                unlocked, though verifying your email is still recommended.
+              </span>
             </div>
-            <h1 className="mt-4 font-display text-xl font-bold text-slate-900 dark:text-white">
-              Verify your admin email address
-            </h1>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-              Firestore security rules protect the Admin Console by requiring a verified email for{' '}
-              <strong className="text-slate-900 dark:text-white">{ADMIN_EMAIL}</strong>. Confirm the
-              verification link in your inbox to unlock user management, Virtual ID controls, and
-              moderation audit.
-            </p>
-            {notice && (
-              <p
-                className={`mt-4 text-xs font-medium ${
-                  notice.tone === 'error'
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-emerald-700 dark:text-emerald-400'
-                }`}
-              >
-                {notice.text}
-              </p>
-            )}
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={handleSendAdminVerification}
                 disabled={verifySending}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700 disabled:opacity-60 transition-colors"
               >
-                <MailCheck className="h-4 w-4" />
-                <span>{verifySending ? 'Sending...' : 'Send Verification Email'}</span>
+                <span>{verifySending ? 'Sending...' : 'Send Verification'}</span>
               </button>
               <button
                 type="button"
@@ -896,15 +866,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   await onRefreshAuth();
                   loadAdminData(true);
                 }}
-                className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 px-4 py-2.5 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800 px-2.5 py-1.5 font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 transition-colors"
               >
-                <RefreshCw className="h-4 w-4" />
-                <span>I’ve Verified — Refresh</span>
+                <RefreshCw className="h-3 w-3" />
+                <span>Refresh</span>
               </button>
             </div>
           </div>
-        ) : (
-          <>
+        )}
+
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
               <div>
                 <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
@@ -1446,8 +1416,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </section>
               </div>
             )}
-          </>
-        )}
       </main>
 
       {/* Confirm Ban / Unban / Reclaim / Delete Modal */}

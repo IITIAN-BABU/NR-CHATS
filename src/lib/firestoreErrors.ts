@@ -29,6 +29,7 @@ export interface FirestoreErrorInfo {
 export type AppErrorCode =
   | 'banned'
   | 'deleted'
+  | 'unauthenticated'
   | 'number-already-claimed'
   | 'number-reserved'
   | 'permission-denied'
@@ -39,6 +40,13 @@ export function classifyError(error: unknown): AppErrorCode {
   const code = String((error as { code?: string })?.code ?? '').toLowerCase();
   const msg = (error instanceof Error ? error.message : String(error ?? '')).toLowerCase();
 
+  if (
+    code.includes('unauthenticated') ||
+    msg.includes('unauthenticated') ||
+    msg.includes('sign-in required')
+  ) {
+    return 'unauthenticated';
+  }
   if (msg.includes('account-deleted') || msg.includes('has been deleted') || msg.includes('revoked')) {
     return 'deleted';
   }
@@ -78,7 +86,12 @@ export function getFriendlyFirestoreError(
   fallback = 'Something went wrong. Please try again.'
 ): string {
   const kind = classifyError(error);
+  const rawCode = String((error as { code?: string })?.code ?? '').trim();
+  const rawMsg = error instanceof Error ? error.message.trim() : String(error ?? '').trim();
+
   switch (kind) {
+    case 'unauthenticated':
+      return 'Sign-in required. Please sign in again to continue.';
     case 'deleted':
       return 'This account has been deleted and access has been revoked by the administrator.';
     case 'banned':
@@ -87,13 +100,18 @@ export function getFriendlyFirestoreError(
       return 'This 10-Digit NR Virtual ID is reserved by the administrator and cannot be claimed.';
     case 'number-already-claimed':
       return 'That 10-Digit NR Virtual ID is already claimed by another user. Please choose a different ID.';
-    case 'permission-denied':
-      return 'Permission denied. Your account may be banned, unverified, or restricted from performing this action.';
+    case 'permission-denied': {
+      if (!auth.currentUser) {
+        return 'Sign-in required. Please sign in again to perform this action.';
+      }
+      const detail = rawMsg && !rawMsg.startsWith('{') ? rawMsg : 'Missing or insufficient permissions.';
+      return `Firestore denied this request (${rawCode || 'permission-denied'}): ${detail}`;
+    }
     case 'offline':
       return 'Connection unavailable. Please check your internet connection and try again.';
     default:
-      if (error instanceof Error && error.message && !error.message.startsWith('{')) {
-        return error.message;
+      if (rawMsg && !rawMsg.startsWith('{')) {
+        return rawCode ? `${rawMsg} (${rawCode})` : rawMsg;
       }
       return fallback;
   }
@@ -104,8 +122,10 @@ export function logFirestoreError(
   operationType: OperationType,
   path: string | null
 ): FirestoreErrorInfo {
+  const code = String((error as { code?: string })?.code ?? '');
+  const message = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: code ? `[${code}] ${message}` : message,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -121,7 +141,14 @@ export function logFirestoreError(
     operationType,
     path,
   };
-  console.error('NR CHATS Firestore Error:', JSON.stringify(errInfo));
+  console.error('NR CHATS Firestore Error:', {
+    code,
+    message,
+    operationType,
+    path,
+    uid: auth.currentUser?.uid ?? null,
+    email: auth.currentUser?.email ?? null,
+  });
   return errInfo;
 }
 

@@ -186,7 +186,7 @@ function AppInner() {
           }
 
           // Immediate enforcement if Admin banned this user while logged in
-          if (data.isBlocked && !isAdminAccount) {
+          if ((data.isBlocked === true || data.status === 'banned') && !isAdminAccount) {
             setBlockedNotice(
               'Your account has been banned by the administrator. You cannot send or read messages.'
             );

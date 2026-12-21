@@ -20,6 +20,7 @@ export interface UserProfile {
   email: string;
   nrNumber: string;
   isBlocked: boolean;
+  status?: string;
   isDeleted?: boolean;
   deletedAt?: Timestamp | null;
   role: 'user' | 'admin';

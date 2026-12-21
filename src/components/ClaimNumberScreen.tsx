@@ -156,7 +156,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
         if (userData.isDeleted) {
           throw new Error('account-deleted');
         }
-        if (userData.isBlocked) {
+        if (userData.isBlocked === true || userData.status === 'banned') {
           throw new Error('Your account has been banned by the administrator.');
         }
         if (userData.nrNumber) {
