@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { doc, getDoc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import { auth, db, isAdminEmail, testFirestoreConnection } from './lib/firebaseConfig';
+import { clearUserSessionCaches } from './lib/crypto';
 import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
 import { useBackHandler } from './hooks/useBackNavigation';
 import type { ThemeMode, UserProfile, ViewportMode } from './types/chat';
@@ -72,21 +73,46 @@ function AppInner() {
     testFirestoreConnection();
   }, []);
 
-  // Auth Readiness Gate
+  // Auth Readiness Gate — clear previous user's cached chat state on logout or account switch
   useEffect(() => {
+    const ACTIVE_UID_KEY = 'nr_chats_active_uid';
     const unsubscribe = onAuthStateChanged(auth, (user) => {
+      let previousUid: string | null = null;
+      try {
+        previousUid = localStorage.getItem(ACTIVE_UID_KEY);
+      } catch {
+        // Ignore storage error
+      }
+
+      if (!user) {
+        clearUserSessionCaches(previousUid);
+        try {
+          localStorage.removeItem(ACTIVE_UID_KEY);
+        } catch {
+          // Ignore storage error
+        }
+        setProfile(null);
+        setActiveView('chats');
+      } else {
+        if (previousUid && previousUid !== user.uid) {
+          clearUserSessionCaches(previousUid);
+        }
+        try {
+          localStorage.setItem(ACTIVE_UID_KEY, user.uid);
+        } catch {
+          // Ignore storage error
+        }
+        if (isAdminEmail(user.email)) {
+          // Automatic admin detection — default straight to Admin Dashboard
+          setActiveView('admin');
+        } else {
+          setActiveView('chats');
+        }
+      }
+
       setFirebaseUser(user);
       setEmailVerified(Boolean(user?.emailVerified));
       setAuthReady(true);
-      if (!user) {
-        setProfile(null);
-        setActiveView('chats');
-      } else if (isAdminEmail(user.email)) {
-        // Automatic admin detection — default straight to Admin Dashboard
-        setActiveView('admin');
-      } else {
-        setActiveView('chats');
-      }
     });
     return unsubscribe;
   }, []);
@@ -194,10 +220,17 @@ function AppInner() {
   }, []);
 
   const handleSignOut = useCallback(async () => {
+    const prevUid = auth.currentUser?.uid ?? profile?.uid ?? null;
+    clearUserSessionCaches(prevUid);
+    try {
+      localStorage.removeItem('nr_chats_active_uid');
+    } catch {
+      // Ignore storage error
+    }
     await signOut(auth);
     setProfile(null);
     setActiveView('chats');
-  }, []);
+  }, [profile?.uid]);
 
   const handleRefreshAuth = useCallback(async () => {
     if (!auth.currentUser) return;
@@ -242,6 +275,7 @@ function AppInner() {
     return (
       <>
         <AdminDashboard
+          key={`admin-${profile.uid}`}
           currentUser={profile}
           emailVerified={emailVerified}
           theme={theme}
@@ -260,6 +294,7 @@ function AppInner() {
     return (
       <>
         <ClaimNumberScreen
+          key={`claim-${profile.uid}`}
           profile={profile}
           theme={theme}
           isAdmin={isAdmin}
@@ -279,6 +314,7 @@ function AppInner() {
   return (
     <>
       <ChatWorkspace
+        key={`chats-${profile.uid}`}
         profile={profile}
         emailVerified={emailVerified}
         isAdmin={isAdmin}

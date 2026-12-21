@@ -118,6 +118,38 @@ export function saveChatPassphrase(chatId: string, passphrase: string): void {
   }
 }
 
+export function clearCryptoKeyCache(): void {
+  keyCache.clear();
+}
+
+/**
+ * Clears in-memory encryption keys and cached per-user chat state in localStorage
+ * when logging out or switching to a different account on the same device.
+ * Preserves global UI preferences (theme, viewport).
+ */
+export function clearUserSessionCaches(previousUid?: string | null): void {
+  clearCryptoKeyCache();
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (
+        previousUid &&
+        (key === `nr_chats_notifications_enabled_${previousUid}` ||
+          key === `nr_chats_muted_chats_${previousUid}` ||
+          key === `nr_chats_admin_dismissed_reports_${previousUid}` ||
+          (key.startsWith('nr_chats_passphrase_') && key.includes(previousUid)))
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // Ignore storage access issues
+  }
+}
+
 async function deriveConversationKey(
   chatId: string,
   participantIds: string[],

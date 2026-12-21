@@ -52,6 +52,8 @@ import {
   formatNrNumber,
   getAvatarTone,
   getInitials,
+  isValidTenDigitNumber,
+  normalizeNrNumber,
 } from '../lib/formatters';
 import {
   BASE_DOCUMENT_TITLE,
@@ -168,6 +170,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [sendError, setSendError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedOwn, setCopiedOwn] = useState(false);
+  const [peerStatusByChatId, setPeerStatusByChatId] = useState<
+    Record<
+      string,
+      | { status: 'active' }
+      | { status: 'deleted'; reason: string }
+      | { status: 'replaced'; newPeer: NumberClaim }
+    >
+  >({});
 
   // Modals & Menus
   const [showNewChat, setShowNewChat] = useState(false);
@@ -906,6 +916,88 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     };
   }, [messages.length, activeChatId, activeIsUnlocked, scrollToLatestMessage]);
 
+  // Verify whether the peer's account / 10-Digit NR Virtual ID still points to the same live UID
+  const verifyLivePeerStatus = useCallback(
+    async (thread: DecryptedChatThread, expectedPeerUid: string) => {
+      const resolvedChatId = getChatId(profile.uid, expectedPeerUid);
+      const digits = normalizeNrNumber(thread.peerNumber);
+
+      try {
+        if (isValidTenDigitNumber(digits)) {
+          const numSnap = await getDoc(doc(db, 'numbers', digits));
+          if (!numSnap.exists()) {
+            setPeerStatusByChatId((prev) => ({
+              ...prev,
+              [resolvedChatId]: {
+                status: 'deleted',
+                reason: 'This account no longer exists.',
+              },
+            }));
+            return { status: 'deleted' as const };
+          }
+          const numData = numSnap.data() as NumberClaim;
+          if (numData.isReserved) {
+            setPeerStatusByChatId((prev) => ({
+              ...prev,
+              [resolvedChatId]: {
+                status: 'deleted',
+                reason: 'This account no longer exists (ID is reserved by Admin).',
+              },
+            }));
+            return { status: 'deleted' as const };
+          }
+          if (
+            isValidAuthUid(numData.ownerUid) &&
+            numData.ownerUid !== expectedPeerUid &&
+            numData.ownerUid !== profile.uid
+          ) {
+            setPeerStatusByChatId((prev) => ({
+              ...prev,
+              [resolvedChatId]: {
+                status: 'replaced',
+                newPeer: numData,
+              },
+            }));
+            return { status: 'replaced' as const, newPeer: numData };
+          }
+        }
+
+        // Verified Admin can also inspect /users/{peerUid} directly (private for normal users per rules)
+        if (isAdmin && isValidAuthUid(expectedPeerUid)) {
+          const userSnap = await getDoc(doc(db, 'users', expectedPeerUid));
+          if (!userSnap.exists() || userSnap.data()?.isDeleted === true) {
+            setPeerStatusByChatId((prev) => ({
+              ...prev,
+              [resolvedChatId]: {
+                status: 'deleted',
+                reason: 'This account no longer exists.',
+              },
+            }));
+            return { status: 'deleted' as const };
+          }
+        }
+
+        setPeerStatusByChatId((prev) => ({
+          ...prev,
+          [resolvedChatId]: { status: 'active' },
+        }));
+        return { status: 'active' as const };
+      } catch (err) {
+        console.warn('[NR CHATS] Live peer UID check skipped:', err);
+        return null;
+      }
+    },
+    [profile.uid, isAdmin]
+  );
+
+  // Re-verify active thread whenever opened (including from a notification click)
+  useEffect(() => {
+    if (!activeThread || !activeChatId) return;
+    const peerUid = resolvePeerUid(profile.uid, activeThread, activeChatId);
+    if (!peerUid) return;
+    verifyLivePeerStatus(activeThread, peerUid);
+  }, [activeChatId, activeThread?.peerUid, activeThread?.peerNumber, profile.uid, verifyLivePeerStatus]);
+
   const handleOpenThread = (thread: DecryptedChatThread) => {
     setRowMenuChatId(null);
     setShowHeaderMenu(false);
@@ -927,6 +1019,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
     setActiveChatId(resolvedChatId);
+    verifyLivePeerStatus(normalizedThread, peerUid);
   };
 
   const handleCopyOwnNumber = async () => {
@@ -942,24 +1035,42 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const handleStartChatWithPeer = useCallback(
     async (peer: NumberClaim) => {
-      if (!isValidAuthUid(peer.ownerUid) || peer.ownerUid === profile.uid) {
+      // Always fetch the live ownerUid from numbers/{nrNumber} so we never target a deleted UID
+      let livePeer: NumberClaim = peer;
+      const digits = normalizeNrNumber(peer.nrNumber);
+      if (isValidTenDigitNumber(digits)) {
+        const liveSnap = await getDoc(doc(db, 'numbers', digits));
+        if (!liveSnap.exists()) {
+          throw new Error(
+            'This account no longer exists. Ask them to share their new 10-Digit NR Virtual ID.'
+          );
+        }
+        const liveData = liveSnap.data() as NumberClaim;
+        if (liveData.isReserved) {
+          throw new Error('This 10-Digit NR Virtual ID is reserved by the administrator.');
+        }
+        livePeer = liveData;
+      }
+
+      if (!isValidAuthUid(livePeer.ownerUid) || livePeer.ownerUid === profile.uid) {
         throw new Error('Invalid recipient account ID. Please try searching again.');
       }
-      const chatId = getChatId(profile.uid, peer.ownerUid);
+
+      const sortedIds = [profile.uid, livePeer.ownerUid].sort();
+      const chatId = getChatId(profile.uid, livePeer.ownerUid);
       const chatRef = doc(db, 'chats', chatId);
       const existing = await getDoc(chatRef);
       if (!existing.exists()) {
-        const sortedIds = [profile.uid, peer.ownerUid].sort();
         const basePayload = {
           chatId,
           participantIds: sortedIds,
           participantNames: {
             [profile.uid]: profile.displayName,
-            [peer.ownerUid]: peer.displayName,
+            [livePeer.ownerUid]: livePeer.displayName,
           },
           participantNumbers: {
             [profile.uid]: profile.nrNumber,
-            [peer.ownerUid]: peer.nrNumber,
+            [livePeer.ownerUid]: livePeer.nrNumber,
           },
           lastMessageCiphertext: '',
           lastMessageIv: '',
@@ -967,9 +1078,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           lastMessageAt: serverTimestamp(),
           unreadCounts: {
             [profile.uid]: 0,
-            [peer.ownerUid]: 0,
+            [livePeer.ownerUid]: 0,
           },
-          blockedBy: blockedUsersList.includes(peer.ownerUid) ? [profile.uid] : [],
+          blockedBy: blockedUsersList.includes(livePeer.ownerUid) ? [profile.uid] : [],
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -982,7 +1093,25 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           console.warn('[NR CHATS] Creating chat without optional participants field:', err);
           await setDoc(chatRef, basePayload);
         }
+      } else {
+        try {
+          await setDoc(
+            chatRef,
+            {
+              participantIds: sortedIds,
+              participants: sortedIds,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (err) {
+          console.warn('[NR CHATS] Refreshing existing chat participants skipped:', err);
+        }
       }
+      setPeerStatusByChatId((prev) => ({
+        ...prev,
+        [chatId]: { status: 'active' },
+      }));
       setActiveChatId(chatId);
       window.setTimeout(() => inputRef.current?.focus(), 60);
     },
@@ -1055,6 +1184,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const handleSendMessage = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!activeThread) return;
+    const activeStatus = activeChatId ? peerStatusByChatId[activeChatId] : undefined;
+    if (activeStatus?.status === 'deleted' || activeStatus?.status === 'replaced') {
+      setSendError(
+        activeStatus.status === 'replaced'
+          ? 'This account was replaced by a new account. Tap "Message New Account" below to start a fresh chat.'
+          : 'This account no longer exists. Start a fresh chat using their new 10-Digit NR Virtual ID.'
+      );
+      return;
+    }
     if (activeThread.blockedByMe || activeThread.blockedByPeer) {
       setSendError('Messaging is disabled for this blocked conversation.');
       return;
@@ -1784,7 +1922,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       )}
                     </h2>
                     <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                      ID: {formatNrNumber(activeThread.peerNumber)} · App-only
+                      {activeChatId &&
+                      (peerStatusByChatId[activeChatId]?.status === 'deleted' ||
+                        peerStatusByChatId[activeChatId]?.status === 'replaced')
+                        ? 'This account no longer exists'
+                        : `ID: ${formatNrNumber(activeThread.peerNumber)} · App-only`}
                     </p>
                   </div>
                 </div>
@@ -1965,8 +2107,58 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
               )}
 
-              {/* Bottom Composer OR Block Banner — sticky/fixed at bottom with safe-area padding */}
-              {conversationBlocked ? (
+              {/* Bottom Composer OR Deleted/Replaced Account State OR Block Banner — sticky/fixed at bottom with safe-area padding */}
+              {activeChatId && peerStatusByChatId[activeChatId]?.status === 'replaced' ? (
+                <div className="px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center space-y-2.5">
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                    This account no longer exists. This 10-Digit NR Virtual ID now belongs to a new
+                    account.
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const statusEntry = peerStatusByChatId[activeChatId];
+                        if (statusEntry?.status === 'replaced') {
+                          handleStartChatWithPeer(statusEntry.newPeer).catch((err) => {
+                            setSendError(
+                              getFriendlyFirestoreError(err, 'Could not start fresh chat.')
+                            );
+                          });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                    >
+                      <MessageSquarePlus className="h-3.5 w-3.5" />
+                      <span>Message New Account</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewChat(true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                    >
+                      <span>Search Virtual ID</span>
+                    </button>
+                  </div>
+                </div>
+              ) : activeChatId && peerStatusByChatId[activeChatId]?.status === 'deleted' ? (
+                <div className="px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center space-y-2.5">
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                    {peerStatusByChatId[activeChatId]?.status === 'deleted'
+                      ? (peerStatusByChatId[activeChatId] as { status: 'deleted'; reason: string })
+                          .reason
+                      : 'This account no longer exists.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewChat(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                  >
+                    <MessageSquarePlus className="h-3.5 w-3.5" />
+                    <span>Start Fresh Chat</span>
+                  </button>
+                </div>
+              ) : conversationBlocked ? (
                 <div className="px-4 pt-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center">
                   {activeThread.blockedByMe ? (
                     <button
