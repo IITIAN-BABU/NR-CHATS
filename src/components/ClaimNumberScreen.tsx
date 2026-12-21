@@ -232,11 +232,11 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
               One-time setup · Welcome, {profile.displayName}
             </p>
             <h1 className="mt-2 font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-              Claim Your 10-Digit NR Number
+              Claim Your 10-Digit NR Virtual ID
             </h1>
             <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-              Share this unique virtual number instead of your real phone number or email. Once
-              claimed, it is locked permanently to your account.
+              App-only ID, not a telecom/SIM mobile number. Share this virtual ID inside NR CHATS
+              instead of your real phone number or email. Once claimed, it is locked to your account.
             </p>
           </div>
 
@@ -256,7 +256,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
               htmlFor="custom-nr-number"
               className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2"
             >
-              Search a custom 10-digit number
+              Search a custom 10-Digit NR Virtual ID (App-only ID, not a telecom/SIM mobile number)
             </label>
             <div className="relative">
               <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -360,7 +360,9 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
           {/* Selection summary & Claim button */}
           <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Selected NR Number</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Selected 10-Digit NR Virtual ID (App-only ID)
+              </p>
               <p className="mt-0.5 font-mono text-lg font-bold tracking-wider tabular-nums text-slate-900 dark:text-white">
                 {isValidTenDigitNumber(selectedNumber)
                   ? formatNrNumber(selectedNumber)

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Check, KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
+import { ArrowLeft, Check, KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
+import { useBackHandler } from '../hooks/useBackNavigation';
 import {
   getChatSafetyFingerprint,
   getSavedChatPassphrase,
@@ -31,6 +32,8 @@ export const ChatSecurityModal: React.FC<ChatSecurityModalProps> = ({
     getChatSafetyFingerprint(thread.chatId, thread.participantIds).then(setFingerprint);
   }, [isOpen, thread]);
 
+  const { requestBack } = useBackHandler('chat-security', Boolean(isOpen && thread), onClose);
+
   if (!isOpen || !thread) return null;
 
   const handleSavePassphrase = async (e: React.FormEvent) => {
@@ -60,8 +63,16 @@ export const ChatSecurityModal: React.FC<ChatSecurityModalProps> = ({
     >
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={requestBack}
+              aria-label="Go back"
+              className="inline-flex h-9 w-9 -ml-1.5 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 shrink-0">
               <ShieldCheck className="h-5 w-5" />
             </div>
             <div>
@@ -78,9 +89,9 @@ export const ChatSecurityModal: React.FC<ChatSecurityModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestBack}
             aria-label="Close"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
           >
             <X className="h-4 w-4" />
           </button>

@@ -3,6 +3,7 @@ import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { doc, getDoc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
 import { auth, db, isAdminEmail, testFirestoreConnection } from './lib/firebaseConfig';
 import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
+import { useBackHandler } from './hooks/useBackNavigation';
 import type { ThemeMode, UserProfile, ViewportMode } from './types/chat';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
@@ -187,6 +188,10 @@ function AppInner() {
   }, []);
 
   const isAdmin = isAdminEmail(firebaseUser?.email);
+
+  useBackHandler('admin-chats', Boolean(isAdmin && activeView === 'chats'), () =>
+    setActiveView('admin')
+  );
 
   // Boot / Loading splash
   if (!authReady || (firebaseUser && profileLoading)) {

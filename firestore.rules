@@ -11,8 +11,7 @@ service cloud.firestore {
     // ---------------------------------------------------------
     // Global Identity & Validation Helpers
     // ---------------------------------------------------------
-    // NOTE: To change the Admin email, update the string below
-    // to match ADMIN_EMAIL in src/lib/firebaseConfig.ts.
+    // Keep matching ADMIN_EMAIL in src/lib/firebaseConfig.ts
     function adminEmail() {
       return 'rjmathematician0007@gmail.com';
     }
@@ -33,7 +32,7 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Strict verified-email Admin gate prevents email spoofing
+    // Verified-email Admin gate prevents email spoofing
     function isAdmin() {
       return isSignedIn()
         && request.auth.token.email == adminEmail()
@@ -60,7 +59,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // Schema Validation Blueprints (synced with firebase-blueprint.json)
+    // Schema Validation Blueprints
     // ---------------------------------------------------------
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll([
@@ -69,7 +68,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'nrNumber',
-          'isBlocked', 'role', 'createdAt', 'updatedAt'
+          'isBlocked', 'role', 'blockedUsers', 'lockedChats',
+          'createdAt', 'updatedAt'
         ])
         && data.uid is string
         && data.uid == uid
@@ -87,6 +87,8 @@ service cloud.firestore {
         && data.isBlocked is bool
         && data.role is string
         && data.role in ['user', 'admin']
+        && (!('blockedUsers' in data) || (data.blockedUsers is list && data.blockedUsers.size() <= 500))
+        && (!('lockedChats' in data) || (data.lockedChats is map && data.lockedChats.size() <= 200))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -116,7 +118,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'chatId', 'participantIds', 'participantNames', 'participantNumbers',
           'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
-          'lastMessageAt', 'unreadCounts', 'createdAt', 'updatedAt'
+          'lastMessageAt', 'unreadCounts', 'blockedBy', 'createdAt', 'updatedAt'
         ])
         && data.chatId is string
         && data.chatId == chatId
@@ -146,8 +148,23 @@ service cloud.firestore {
         && data.unreadCounts is map
         && data.unreadCounts.size() == 2
         && data.unreadCounts.keys().hasAll(data.participantIds)
+        && (!('blockedBy' in data) || (data.blockedBy is list && data.blockedBy.size() <= 2))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidBlockChange(newData, oldData) {
+      let oldList = ('blockedBy' in oldData) ? oldData.blockedBy : [];
+      let newList = ('blockedBy' in newData) ? newData.blockedBy : [];
+      return newList == oldList
+        || (
+          (request.auth.uid in newList) != (request.auth.uid in oldList)
+          && newList.size() <= 2
+          && (
+            (newList.size() == oldList.size() + 1 && newList.hasAll(oldList) && request.auth.uid in newList)
+            || (oldList.size() == newList.size() + 1 && oldList.hasAll(newList) && !(request.auth.uid in newList))
+          )
+        );
     }
 
     function isValidEncryptedMessage(data, chatId, messageId) {
@@ -185,6 +202,43 @@ service cloud.firestore {
         && (!('readAt' in data) || data.readAt is timestamp);
     }
 
+    function isValidReport(data, reportId) {
+      return data.keys().hasAll([
+          'id', 'reporterUid', 'reporterNrNumber',
+          'reportedUid', 'reportedNrNumber', 'reportedName',
+          'reason', 'note', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'reporterUid', 'reporterNrNumber',
+          'reportedUid', 'reportedNrNumber', 'reportedName',
+          'reason', 'note', 'status', 'createdAt', 'resolvedAt'
+        ])
+        && data.id is string
+        && data.id == reportId
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.reporterUid is string
+        && data.reporterUid.size() <= 128
+        && data.reporterNrNumber is string
+        && data.reporterNrNumber.size() <= 10
+        && data.reportedUid is string
+        && data.reportedUid.size() <= 128
+        && data.reportedUid != data.reporterUid
+        && data.reportedNrNumber is string
+        && data.reportedNrNumber.size() <= 10
+        && data.reportedName is string
+        && data.reportedName.size() >= 1
+        && data.reportedName.size() <= 60
+        && data.reason is string
+        && data.reason in ['Spam', 'Harassment', 'Suspicious/Illegal', 'Other']
+        && data.note is string
+        && data.note.size() <= 500
+        && data.status is string
+        && data.status in ['open', 'resolved']
+        && data.createdAt is timestamp
+        && (!('resolvedAt' in data) || data.resolvedAt == null || data.resolvedAt is timestamp);
+    }
+
     function isChatParticipant(chatId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/chats/$(chatId))
@@ -192,7 +246,7 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // /users/{uid} — Private Account Profiles (PII isolated)
+    // /users/{uid} — Private Account Profiles, blockedUsers & lockedChats
     // ---------------------------------------------------------
     match /users/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -216,15 +270,17 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Action 1: Verified Admin can block/unblock or release a number
+          // Action 1: Verified Admin can block/unblock or release a Virtual ID
           (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['isBlocked', 'nrNumber', 'updatedAt']))
-          // Action 2: Owner renames displayName (cannot self-unblock or edit role)
+          // Action 2: Owner updates displayName, blockedUsers, or lockedChats (salted SHA-256 hashes only)
           || (isOwner(uid)
             && existing().isBlocked == false
             && incoming().isBlocked == existing().isBlocked
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
-          // Action 3: Owner atomically claims a unique 10-digit NR number
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'blockedUsers', 'lockedChats', 'updatedAt'
+            ]))
+          // Action 3: Owner atomically claims a unique 10-Digit NR Virtual ID
           || (isOwner(uid)
             && existing().isBlocked == false
             && existing().nrNumber == ''
@@ -237,15 +293,12 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // /numbers/{nrNumber} — Unique 10-Digit Number Lock Registry
+    // /numbers/{nrNumber} — Unique 10-Digit NR Virtual ID Registry
     // ---------------------------------------------------------
     match /numbers/{nrNumber} {
-      // Single-doc lookup allows checking availability & starting chats without exposing PII
       allow get: if isValidNrNumber(nrNumber) && isSignedIn() && (isAdmin() || isNotBlocked());
-      // Directory listing restricted strictly to verified Admin
       allow list: if isAdmin();
 
-      // Atomic claim: must match user profile nrNumber in the same transaction/batch
       allow create: if isValidNrNumber(nrNumber)
         && isSignedIn()
         && isNotBlocked()
@@ -267,20 +320,17 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']))
         );
 
-      // Only verified Admin can release/unassign a claimed number
       allow delete: if isValidNrNumber(nrNumber) && isAdmin();
     }
 
     // ---------------------------------------------------------
-    // /chats/{chatId} — Encrypted Conversation Metadata
+    // /chats/{chatId} — Encrypted Conversation Metadata + User Block Flags
     // ---------------------------------------------------------
     match /chats/{chatId} {
       allow get: if isValidId(chatId)
         && isSignedIn()
         && (isAdmin() || request.auth.uid in existing().participantIds);
 
-      // Admin can count/list thread metadata for summary KPIs (no plaintext stored here)
-      // Regular users can only query threads containing their UID
       allow list: if isAdmin()
         || (isSignedIn() && request.auth.uid in resource.data.participantIds);
 
@@ -302,17 +352,18 @@ service cloud.firestore {
         && incoming().participantIds == existing().participantIds
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && isValidBlockChange(incoming(), existing())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'participantNames', 'participantNumbers',
           'lastMessageCiphertext', 'lastMessageIv', 'lastMessageSenderId',
-          'lastMessageAt', 'unreadCounts', 'updatedAt'
+          'lastMessageAt', 'unreadCounts', 'blockedBy', 'updatedAt'
         ]);
 
       allow delete: if false;
 
       // ---------------------------------------------------------
       // /chats/{chatId}/messages/{messageId}
-      // Strictly participants ONLY — NOT even Admin can read or decrypt messages
+      // Strictly participants ONLY (NOT Admin) & blocked if either user blocked the other
       // ---------------------------------------------------------
       match /messages/{messageId} {
         allow get: if isValidId(chatId)
@@ -327,6 +378,8 @@ service cloud.firestore {
           && isSignedIn()
           && isNotBlocked()
           && isChatParticipant(chatId)
+          && (!('blockedBy' in get(/databases/$(database)/documents/chats/$(chatId)).data)
+              || get(/databases/$(database)/documents/chats/$(chatId)).data.blockedBy.size() == 0)
           && isValidEncryptedMessage(incoming(), chatId, messageId)
           && incoming().senderId == request.auth.uid
           && incoming().recipientId in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
@@ -334,7 +387,6 @@ service cloud.firestore {
           && !('readAt' in incoming())
           && incoming().createdAt == request.time;
 
-        // Only recipient can update status from sent -> delivered/read (double tick indicators)
         allow update: if isValidId(chatId)
           && isValidId(messageId)
           && isSignedIn()
@@ -355,6 +407,35 @@ service cloud.firestore {
 
         allow delete: if false;
       }
+    }
+
+    // ---------------------------------------------------------
+    // /reports/{reportId} — Metadata-Only Abuse Reports (Admin read/manage)
+    // ---------------------------------------------------------
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(reportId)
+        && isSignedIn()
+        && isNotBlocked()
+        && isValidReport(incoming(), reportId)
+        && incoming().reporterUid == request.auth.uid
+        && incoming().status == 'open'
+        && !('resolvedAt' in incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(reportId)
+        && isAdmin()
+        && isValidReport(incoming(), reportId)
+        && incoming().id == existing().id
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().reportedUid == existing().reportedUid
+        && incoming().reason == existing().reason
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedAt']);
+
+      allow delete: if isValidId(reportId) && isAdmin();
     }
   }
 }

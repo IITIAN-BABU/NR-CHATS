@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
-import { AlertCircle, ArrowRight, Hash, Loader2, Search, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ArrowRight, Hash, Loader2, Search, X } from 'lucide-react';
+import { useBackHandler } from '../hooks/useBackNavigation';
 import { db } from '../lib/firebaseConfig';
 import {
   formatNrNumber,
@@ -30,14 +31,16 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const [result, setResult] = useState<NumberClaim | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  if (!isOpen) return null;
-
   const handleClose = () => {
     setInput('');
     setResult(null);
     setError(null);
     onClose();
   };
+
+  const { requestBack } = useBackHandler('new-chat', isOpen, handleClose);
+
+  if (!isOpen) return null;
 
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,22 +101,32 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     >
       <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
         <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2
-              id="new-chat-title"
-              className="font-display text-lg font-bold text-slate-900 dark:text-white"
+          <div className="flex items-start gap-2">
+            <button
+              type="button"
+              onClick={requestBack}
+              aria-label="Go back"
+              className="inline-flex h-9 w-9 -ml-1.5 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
             >
-              Start Encrypted Chat
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Enter the recipient’s 10-digit NR Number to connect privately.
-            </p>
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div>
+              <h2
+                id="new-chat-title"
+                className="font-display text-lg font-bold text-slate-900 dark:text-white"
+              >
+                Start Encrypted Chat
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Enter their 10-Digit NR Virtual ID (App-only ID, not a telecom/SIM mobile number).
+              </p>
+            </div>
           </div>
           <button
             type="button"
-            onClick={handleClose}
+            onClick={requestBack}
             aria-label="Close modal"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
           >
             <X className="h-4 w-4" />
           </button>
@@ -124,7 +137,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             htmlFor="peer-nr-input"
             className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
           >
-            10-digit NR Number
+            10-Digit NR Virtual ID (App-only ID)
           </label>
           <div className="flex gap-2">
             <div className="relative flex-1">

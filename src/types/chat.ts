@@ -4,6 +4,16 @@ export type ThemeMode = 'light' | 'dark';
 export type ViewportMode = 'auto' | 'desktop' | 'mobile';
 export type MessageStatus = 'sent' | 'delivered' | 'read';
 
+export type ReportReason = 'Spam' | 'Harassment' | 'Suspicious/Illegal' | 'Other';
+export type ReportStatus = 'open' | 'resolved';
+
+export interface ChatLockEntry {
+  hash: string;
+  salt: string;
+  hintType: 'pin' | 'password';
+  updatedAt: string;
+}
+
 export interface UserProfile {
   uid: string;
   displayName: string;
@@ -11,6 +21,8 @@ export interface UserProfile {
   nrNumber: string;
   isBlocked: boolean;
   role: 'user' | 'admin';
+  blockedUsers?: string[];
+  lockedChats?: Record<string, ChatLockEntry>;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -32,6 +44,7 @@ export interface ChatThread {
   lastMessageSenderId: string;
   lastMessageAt: Timestamp | null;
   unreadCounts: Record<string, number>;
+  blockedBy?: string[];
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -48,6 +61,20 @@ export interface EncryptedMessage {
   readAt?: Timestamp | null;
 }
 
+export interface AbuseReport {
+  id: string;
+  reporterUid: string;
+  reporterNrNumber: string;
+  reportedUid: string;
+  reportedNrNumber: string;
+  reportedName: string;
+  reason: ReportReason;
+  note: string;
+  status: ReportStatus;
+  createdAt: Timestamp | null;
+  resolvedAt?: Timestamp | null;
+}
+
 export interface DecryptedMessageView extends EncryptedMessage {
   plaintext: string;
   decryptedOk: boolean;
@@ -60,4 +87,7 @@ export interface DecryptedChatThread extends ChatThread {
   lastMessagePreview: string;
   lastMessageOk: boolean;
   unreadCount: number;
+  blockedByMe: boolean;
+  blockedByPeer: boolean;
+  isLocked: boolean;
 }

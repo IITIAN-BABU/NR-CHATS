@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
+  deleteField,
   doc,
   getDoc,
   limit,
@@ -15,16 +18,22 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Ban,
   Check,
   CheckCheck,
   Copy,
+  Flag,
+  KeyRound,
   Lock,
+  LockOpen,
   MessageSquarePlus,
+  MoreVertical,
   Search,
   Send,
   Settings,
   Shield,
 } from 'lucide-react';
+import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import {
   decryptMessageText,
   encryptMessageText,
@@ -41,6 +50,7 @@ import {
   getInitials,
 } from '../lib/formatters';
 import type {
+  ChatLockEntry,
   ChatThread,
   DecryptedChatThread,
   DecryptedMessageView,
@@ -51,10 +61,12 @@ import type {
   ViewportMode,
 } from '../types/chat';
 import { BrandLogo } from './BrandLogo';
+import { ChatLockModal, type ChatLockModalMode } from './ChatLockModal';
 import { ChatSecurityModal } from './ChatSecurityModal';
 import { NewChatModal } from './NewChatModal';
 import { ProfileSettingsModal } from './ProfileSettingsModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import { ReportUserModal } from './ReportUserModal';
 import { ThemeToggle, ViewportSwitcher } from './ViewportControls';
 
 interface ChatWorkspaceProps {
@@ -91,14 +103,60 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [draftText, setDraftText] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
   const [copiedOwn, setCopiedOwn] = useState(false);
+
+  // Modals & Menus
   const [showNewChat, setShowNewChat] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showSecurity, setShowSecurity] = useState(false);
+  const [showReport, setShowReport] = useState(false);
+  const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const [rowMenuChatId, setRowMenuChatId] = useState<string | null>(null);
   const [cryptoRevision, setCryptoRevision] = useState(0);
+
+  // Per-chat lock session state
+  const [unlockedChatIds, setUnlockedChatIds] = useState<Set<string>>(() => new Set());
+  const [lockModalState, setLockModalState] = useState<{
+    mode: ChatLockModalMode;
+    thread: DecryptedChatThread;
+    openAfterUnlock?: boolean;
+  } | null>(null);
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+
+  const lockedChatsMap = profile.lockedChats ?? {};
+  const blockedUsersList = profile.blockedUsers ?? [];
+
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === text ? null : prev));
+    }, 2200);
+  }, []);
+
+  // Register root exit guard ("Press back again to exit") & active chat back handler
+  useRootExitToast(showToast, true);
+  const { requestBack: requestChatBack } = useBackHandler(
+    'active-chat',
+    Boolean(activeChatId),
+    () => setActiveChatId(null)
+  );
+
+  // Close open dropdown menus when clicking outside
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(e.target as Node)) {
+        setShowHeaderMenu(false);
+      }
+      setRowMenuChatId(null);
+    };
+    document.addEventListener('click', onDocClick);
+    return () => document.removeEventListener('click', onDocClick);
+  }, []);
 
   // Real-time chat list listener scoped strictly to participantIds containing current UID
   useEffect(() => {
@@ -118,14 +176,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             const peerUid = thread.participantIds.find((id) => id !== uid) ?? uid;
             const peerName = thread.participantNames?.[peerUid] || 'NR User';
             const peerNumber = thread.participantNumbers?.[peerUid] || '';
-            const previewResult = thread.lastMessageCiphertext
-              ? await decryptMessageText(
-                  thread.lastMessageCiphertext,
-                  thread.lastMessageIv,
-                  thread.chatId,
-                  thread.participantIds
-                )
-              : { text: 'No messages yet', ok: true };
+            const isLocked = Boolean(lockedChatsMap[thread.chatId]);
+            const blockedBy = thread.blockedBy ?? [];
+            const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
+            const blockedByPeer = blockedBy.includes(peerUid);
+
+            const previewResult =
+              isLocked || !thread.lastMessageCiphertext
+                ? { text: isLocked ? 'Locked chat' : 'No messages yet', ok: true }
+                : await decryptMessageText(
+                    thread.lastMessageCiphertext,
+                    thread.lastMessageIv,
+                    thread.chatId,
+                    thread.participantIds
+                  );
+
             return {
               ...thread,
               peerUid,
@@ -134,6 +199,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               lastMessagePreview: previewResult.text,
               lastMessageOk: previewResult.ok,
               unreadCount: Number(thread.unreadCounts?.[uid] ?? 0),
+              blockedByMe,
+              blockedByPeer,
+              isLocked,
             } satisfies DecryptedChatThread;
           })
         );
@@ -152,27 +220,29 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     );
 
     return unsubscribe;
-  }, [profile.uid, cryptoRevision]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile.uid, cryptoRevision, JSON.stringify(Object.keys(lockedChatsMap)), JSON.stringify(blockedUsersList)]);
 
   const activeThread = useMemo(
     () => threads.find((t) => t.chatId === activeChatId) ?? null,
     [threads, activeChatId]
   );
 
-  // Real-time messages listener for the active conversation
+  // If the active thread becomes locked while not unlocked for this session, hide messages
+  const activeIsUnlocked = activeThread
+    ? !activeThread.isLocked || unlockedChatIds.has(activeThread.chatId)
+    : false;
+
+  // Real-time messages listener for the active unlocked conversation
   useEffect(() => {
-    if (!activeChatId || !activeThread) {
+    if (!activeChatId || !activeThread || !activeIsUnlocked) {
       setMessages([]);
       return;
     }
 
     setMessagesLoading(true);
     const messagesPath = `chats/${activeChatId}/messages`;
-    const q = query(
-      collection(db, messagesPath),
-      orderBy('createdAt', 'asc'),
-      limit(150)
-    );
+    const q = query(collection(db, messagesPath), orderBy('createdAt', 'asc'), limit(150));
 
     const participantIds = activeThread.participantIds;
     const unsubscribe = onSnapshot(
@@ -181,12 +251,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const rawMsgs = snapshot.docs.map((d) => d.data() as EncryptedMessage);
         const decrypted = await Promise.all(
           rawMsgs.map(async (m) => {
-            const res = await decryptMessageText(
-              m.ciphertext,
-              m.iv,
-              m.chatId,
-              participantIds
-            );
+            const res = await decryptMessageText(m.ciphertext, m.iv, m.chatId, participantIds);
             return {
               ...m,
               plaintext: res.text,
@@ -197,7 +262,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         setMessages(decrypted);
         setMessagesLoading(false);
 
-        // Mark incoming unread messages as read (double emerald ticks)
         const unreadIncoming = rawMsgs.filter(
           (m) => m.recipientId === profile.uid && m.status !== 'read'
         );
@@ -216,9 +280,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             },
             updatedAt: serverTimestamp(),
           });
-          batch.commit().catch((err) => {
-            console.warn('Could not update read receipts:', err);
-          });
+          batch.commit().catch(() => {});
         } else if ((activeThread.unreadCounts?.[profile.uid] ?? 0) > 0) {
           updateDoc(doc(db, 'chats', activeChatId), {
             unreadCounts: {
@@ -237,12 +299,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     return unsubscribe;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChatId, profile.uid, cryptoRevision]);
+  }, [activeChatId, activeIsUnlocked, profile.uid, cryptoRevision]);
 
-  // Auto-scroll to latest message
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, activeChatId]);
+
+  const handleOpenThread = (thread: DecryptedChatThread) => {
+    setRowMenuChatId(null);
+    setShowHeaderMenu(false);
+    if (thread.isLocked && !unlockedChatIds.has(thread.chatId)) {
+      setLockModalState({ mode: 'unlock', thread, openAfterUnlock: true });
+      return;
+    }
+    setActiveChatId(thread.chatId);
+  };
 
   const handleCopyOwnNumber = async () => {
     if (!profile.nrNumber) return;
@@ -281,6 +352,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             [profile.uid]: 0,
             [peer.ownerUid]: 0,
           },
+          blockedBy: blockedUsersList.includes(peer.ownerUid) ? [profile.uid] : [],
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -288,12 +360,73 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setActiveChatId(chatId);
       window.setTimeout(() => inputRef.current?.focus(), 60);
     },
-    [profile.uid, profile.displayName, profile.nrNumber]
+    [profile.uid, profile.displayName, profile.nrNumber, blockedUsersList]
   );
+
+  // User-to-User Block / Unblock (syncs both users/{uid}.blockedUsers & chats/{chatId}.blockedBy)
+  const handleToggleBlockPeer = async (thread: DecryptedChatThread) => {
+    setShowHeaderMenu(false);
+    const shouldBlock = !thread.blockedByMe;
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', profile.uid), {
+        blockedUsers: shouldBlock ? arrayUnion(thread.peerUid) : arrayRemove(thread.peerUid),
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'chats', thread.chatId), {
+        blockedBy: shouldBlock ? arrayUnion(profile.uid) : arrayRemove(profile.uid),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      showToast(
+        shouldBlock
+          ? `Blocked ${thread.peerName}. Neither of you can send new messages.`
+          : `Unblocked ${thread.peerName}. You can chat again.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `chats/${thread.chatId}`);
+    }
+  };
+
+  // Per-chat Lock Save / Remove
+  const handleSaveChatLock = async (chatId: string, entry: ChatLockEntry) => {
+    await updateDoc(doc(db, 'users', profile.uid), {
+      [`lockedChats.${chatId}`]: entry,
+      updatedAt: serverTimestamp(),
+    });
+    // Mark unlocked for the rest of current session only after setting, or re-lock? Keep locked on list immediately so user sees lock icon.
+    setUnlockedChatIds((prev) => {
+      const next = new Set(prev);
+      next.delete(chatId);
+      return next;
+    });
+    if (activeChatId === chatId) {
+      setActiveChatId(null);
+    }
+    showToast('Chat locked with your PIN/password.');
+  };
+
+  const handleRemoveChatLock = async (chatId: string) => {
+    await updateDoc(doc(db, 'users', profile.uid), {
+      [`lockedChats.${chatId}`]: deleteField(),
+      updatedAt: serverTimestamp(),
+    });
+    setUnlockedChatIds((prev) => {
+      const next = new Set(prev);
+      next.delete(chatId);
+      return next;
+    });
+    showToast('Chat lock removed.');
+  };
 
   const handleSendMessage = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!activeThread || sending) return;
+    if (activeThread.blockedByMe || activeThread.blockedByPeer) {
+      setSendError('Messaging is disabled for this blocked conversation.');
+      return;
+    }
+
     const text = draftText.trim();
     if (!text) return;
     if (text.length > 2000) {
@@ -360,7 +493,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setDraftText(previousDraft);
       const msg = err instanceof Error ? err.message : 'Failed to send message.';
       if (msg.includes('permission') || msg.includes('Missing or insufficient')) {
-        setSendError('Message blocked by security rules. Please check if your account is active.');
+        setSendError('Message could not be sent. This chat may be blocked or restricted.');
       } else {
         setSendError('Could not deliver message. Please check your connection.');
       }
@@ -375,12 +508,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     if (!q) return threads;
     return threads.filter(
       (t) =>
-        t.peerName.toLowerCase().includes(q) ||
-        t.peerNumber.includes(q.replace(/\s+/g, ''))
+        t.peerName.toLowerCase().includes(q) || t.peerNumber.includes(q.replace(/\s+/g, ''))
     );
   }, [threads, searchTerm]);
 
-  // Group messages by day divider
   const messageGroups = useMemo(() => {
     const groups: { label: string; items: DecryptedMessageView[] }[] = [];
     for (const msg of messages) {
@@ -418,9 +549,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     ? 'flex flex-1 min-w-0'
     : 'hidden md:flex flex-1 min-w-0';
 
+  const conversationBlocked = Boolean(
+    activeThread && (activeThread.blockedByMe || activeThread.blockedByPeer)
+  );
+
   return (
     <div className="h-screen w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden">
-      {/* Compact Workspace Toolbar when viewing in Mobile Preview Mode on a wide screen */}
       {isForcedMobile && (
         <div className="hidden sm:flex items-center justify-between gap-4 px-5 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <BrandLogo size="sm" />
@@ -438,11 +572,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             : 'bg-white dark:bg-slate-900'
         }`}
       >
-        {/* LEFT SIDEBAR: Conversations, Search, Identity */}
+        {/* LEFT SIDEBAR */}
         <aside
           className={`${sidebarVisibilityClass} flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 h-full`}
         >
-          {/* Sidebar Header */}
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
             <BrandLogo size="sm" />
             <div className="flex items-center gap-1">
@@ -471,17 +604,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Own NR Number Quick Strip + New Chat CTA */}
+          {/* Own Virtual ID Strip + New Chat */}
           <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2 shrink-0 bg-slate-50/70 dark:bg-slate-900/60">
             <button
               type="button"
               onClick={handleCopyOwnNumber}
-              title="Click to copy your 10-digit NR Number"
+              title="Copy your 10-Digit NR Virtual ID (App-only ID, not a telecom/SIM mobile number)"
               className="group flex items-center gap-2 min-w-0 text-left rounded-lg px-1.5 py-1 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors"
             >
               <div className="min-w-0">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  My NR Number
+                <p className="text-[10px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                  NR Virtual ID · App-only
                 </p>
                 <p className="font-mono text-xs font-semibold tracking-wider tabular-nums text-slate-900 dark:text-white flex items-center gap-1.5">
                   <span>{formatNrNumber(profile.nrNumber)}</span>
@@ -504,7 +637,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </button>
           </div>
 
-          {/* Search & Viewport switcher */}
+          {/* Search & Viewport Switcher */}
           <div className="px-3.5 pt-3 pb-2 space-y-2 shrink-0">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -512,7 +645,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 type="search"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search by name or 10-digit number"
+                placeholder="Search name or 10-Digit NR Virtual ID"
                 className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-9 pr-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
               />
             </div>
@@ -548,10 +681,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-200">
                   {searchTerm ? 'No matching chats' : 'No conversations yet'}
                 </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-[230px]">
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-[240px]">
                   {searchTerm
-                    ? 'Try another name or 10-digit NR Number.'
-                    : 'Start a private chat by entering another user’s 10-digit NR Number.'}
+                    ? 'Try another name or 10-Digit NR Virtual ID.'
+                    : 'Start a private chat with another user’s 10-Digit NR Virtual ID (app-only ID).'}
                 </p>
                 {!searchTerm && (
                   <button
@@ -566,59 +699,152 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             ) : (
               filteredThreads.map((thread) => {
                 const active = thread.chatId === activeChatId;
+                const rowMenuOpen = rowMenuChatId === thread.chatId;
                 return (
-                  <button
+                  <div
                     key={thread.chatId}
-                    type="button"
-                    onClick={() => setActiveChatId(thread.chatId)}
-                    className={`w-full px-4 py-3.5 flex items-center gap-3 text-left transition-colors ${
+                    className={`relative group ${
                       active
                         ? 'bg-emerald-50/90 dark:bg-emerald-950/40'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
+                    } transition-colors`}
+                    onTouchStart={() => {
+                      longPressTimerRef.current = window.setTimeout(() => {
+                        setRowMenuChatId(thread.chatId);
+                      }, 550);
+                    }}
+                    onTouchEnd={() => {
+                      if (longPressTimerRef.current) {
+                        window.clearTimeout(longPressTimerRef.current);
+                      }
+                    }}
+                    onTouchMove={() => {
+                      if (longPressTimerRef.current) {
+                        window.clearTimeout(longPressTimerRef.current);
+                      }
+                    }}
                   >
-                    <div
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold ${getAvatarTone(
-                        thread.peerUid
-                      )}`}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenThread(thread)}
+                      className="w-full pl-4 pr-10 py-3.5 flex items-center gap-3 text-left"
                     >
-                      {getInitials(thread.peerName)}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {thread.peerName}
-                        </span>
-                        <span
-                          className={`text-[11px] shrink-0 tabular-nums ${
-                            thread.unreadCount > 0
-                              ? 'font-semibold text-emerald-600 dark:text-emerald-400'
-                              : 'text-slate-400 dark:text-slate-500'
-                          }`}
-                        >
-                          {formatChatListTime(thread.lastMessageAt)}
-                        </span>
+                      <div
+                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold ${getAvatarTone(
+                          thread.peerUid
+                        )}`}
+                      >
+                        {getInitials(thread.peerName)}
                       </div>
-                      <div className="mt-0.5 flex items-center justify-between gap-2">
-                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate flex items-center gap-1">
-                          {!thread.lastMessageOk && <Lock className="h-3 w-3 shrink-0" />}
-                          <span className="truncate">{thread.lastMessagePreview}</span>
-                        </p>
-                        {thread.unreadCount > 0 && (
-                          <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-emerald-600 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0">
-                            {thread.unreadCount}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                            <span className="truncate">{thread.peerName}</span>
+                            {thread.isLocked && (
+                              <Lock
+                                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                                aria-label="Locked chat"
+                              />
+                            )}
                           </span>
+                          <span
+                            className={`text-[11px] shrink-0 tabular-nums ${
+                              thread.unreadCount > 0 && !thread.isLocked
+                                ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          >
+                            {formatChatListTime(thread.lastMessageAt)}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between gap-2">
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate flex items-center gap-1">
+                            {thread.isLocked ? (
+                              <span className="italic">Locked chat</span>
+                            ) : thread.blockedByMe ? (
+                              <span className="text-rose-600 dark:text-rose-400">Blocked</span>
+                            ) : (
+                              <>
+                                {!thread.lastMessageOk && <Lock className="h-3 w-3 shrink-0" />}
+                                <span className="truncate">{thread.lastMessagePreview}</span>
+                              </>
+                            )}
+                          </p>
+                          {thread.unreadCount > 0 && !thread.isLocked && (
+                            <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-emerald-600 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0">
+                              {thread.unreadCount}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+
+                    {/* Row quick menu trigger */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setRowMenuChatId(rowMenuOpen ? null : thread.chatId);
+                      }}
+                      aria-label={`Options for ${thread.peerName}`}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200 transition-colors"
+                    >
+                      <MoreVertical className="h-4 w-4" />
+                    </button>
+
+                    {rowMenuOpen && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-3 top-12 z-30 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-xs font-medium"
+                      >
+                        {!thread.isLocked ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRowMenuChatId(null);
+                              setLockModalState({ mode: 'set', thread });
+                            }}
+                            className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            <span>Lock Chat</span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRowMenuChatId(null);
+                                setLockModalState({ mode: 'change', thread });
+                              }}
+                              className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" />
+                              <span>Change PIN / Password</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRowMenuChatId(null);
+                                setLockModalState({ mode: 'remove', thread });
+                              }}
+                              className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <LockOpen className="h-3.5 w-3.5" />
+                              <span>Unlock / Remove Lock</span>
+                            </button>
+                          </>
                         )}
                       </div>
-                    </div>
-                  </button>
+                    )}
+                  </div>
                 );
               })
             )}
           </div>
         </aside>
 
-        {/* RIGHT PANEL: Active Conversation */}
+        {/* RIGHT PANEL */}
         <section className={`${chatPaneVisibilityClass} flex-col h-full nr-chat-canvas relative`}>
           {!activeThread ? (
             <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
@@ -630,8 +856,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   End-to-End Encrypted Messaging
                 </h2>
                 <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Select a conversation from the left or start a new private thread using any
-                  10-digit NR Number. All messages are encrypted on-device with AES-GCM 256-bit.
+                  Select a chat or start a new private thread using a 10-Digit NR Virtual ID
+                  (App-only ID, not a telecom/SIM mobile number).
                 </p>
                 <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
                   <button
@@ -659,8 +885,35 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
                 <p className="mt-6 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-center gap-1.5">
                   <Lock className="h-3 w-3" />
-                  <span>Text-only · Encrypted in Firestore</span>
+                  <span>Text-only · Encrypted on your device</span>
                 </p>
+              </div>
+            </div>
+          ) : !activeIsUnlocked ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+              <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 max-w-sm shadow-sm">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
+                  <Lock className="h-5 w-5" />
+                </div>
+                <h2 className="mt-4 font-display text-lg font-bold text-slate-900 dark:text-white">
+                  Locked chat
+                </h2>
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  Enter your PIN or password to open messages with {activeThread.peerName}.
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLockModalState({
+                      mode: 'unlock',
+                      thread: activeThread,
+                      openAfterUnlock: true,
+                    })
+                  }
+                  className="mt-5 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                >
+                  Unlock Chat
+                </button>
               </div>
             </div>
           ) : (
@@ -670,11 +923,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <div className="flex items-center gap-3 min-w-0">
                   <button
                     type="button"
-                    onClick={() => setActiveChatId(null)}
+                    onClick={requestChatBack}
                     aria-label="Back to chats"
-                    className={`${
-                      isForcedMobile ? 'inline-flex' : 'inline-flex md:hidden'
-                    } h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 shrink-0`}
+                    title="Back to chat list"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
                   >
                     <ArrowLeft className="h-4 w-4" />
                   </button>
@@ -686,24 +938,129 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     {getInitials(activeThread.peerName)}
                   </div>
                   <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                      {activeThread.peerName}
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                      <span className="truncate">{activeThread.peerName}</span>
+                      {activeThread.isLocked && (
+                        <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      )}
                     </h2>
                     <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                      {formatNrNumber(activeThread.peerNumber)} · Encrypted
+                      ID: {formatNrNumber(activeThread.peerNumber)} · App-only
                     </p>
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowSecurity(true)}
-                  title="Encryption info & shared passphrase"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span className="hidden sm:inline">Security</span>
-                </button>
+                {/* Header Three-Dots Menu */}
+                <div ref={headerMenuRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowHeaderMenu((prev) => !prev)}
+                    aria-label="Chat options"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
+                  >
+                    <MoreVertical className="h-4 w-4" />
+                  </button>
+
+                  {showHeaderMenu && (
+                    <div className="absolute right-0 top-11 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1.5 text-xs font-medium">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          setShowSecurity(true);
+                        }}
+                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <Shield className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                        <span>Encryption & Security</span>
+                      </button>
+
+                      {!activeThread.isLocked ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowHeaderMenu(false);
+                            setLockModalState({ mode: 'set', thread: activeThread });
+                          }}
+                          className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <Lock className="h-4 w-4 text-slate-500" />
+                          <span>Lock Chat</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowHeaderMenu(false);
+                              setUnlockedChatIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(activeThread.chatId);
+                                return next;
+                              });
+                              setActiveChatId(null);
+                            }}
+                            className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                            <span>Lock Now</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowHeaderMenu(false);
+                              setLockModalState({ mode: 'change', thread: activeThread });
+                            }}
+                            className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <KeyRound className="h-4 w-4 text-slate-500" />
+                            <span>Change Lock PIN / Password</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowHeaderMenu(false);
+                              setLockModalState({ mode: 'remove', thread: activeThread });
+                            }}
+                            className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <LockOpen className="h-4 w-4 text-slate-500" />
+                            <span>Unlock / Remove Lock</span>
+                          </button>
+                        </>
+                      )}
+
+                      <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleBlockPeer(activeThread)}
+                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <Ban
+                          className={`h-4 w-4 ${
+                            activeThread.blockedByMe
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        />
+                        <span>{activeThread.blockedByMe ? 'Unblock User' : 'Block User'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          setShowReport(true);
+                        }}
+                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                      >
+                        <Flag className="h-4 w-4" />
+                        <span>Report User</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </header>
 
               {/* Messages Feed */}
@@ -764,7 +1121,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                                 <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
                                 {mine &&
                                   (msg.status === 'read' ? (
-                                    <CheckCheck className="h-3.5 w-3.5 text-sky-200" aria-label="Read" />
+                                    <CheckCheck
+                                      className="h-3.5 w-3.5 text-sky-200"
+                                      aria-label="Read"
+                                    />
                                   ) : msg.status === 'delivered' ? (
                                     <CheckCheck className="h-3.5 w-3.5 opacity-80" aria-label="Delivered" />
                                   ) : (
@@ -788,42 +1148,71 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
               )}
 
-              {/* Text-Only Message Composer */}
-              <form
-                onSubmit={handleSendMessage}
-                className="px-3 sm:px-4 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-end gap-2 shrink-0"
-              >
-                <textarea
-                  ref={inputRef}
-                  rows={1}
-                  maxLength={2000}
-                  value={draftText}
-                  onChange={(e) => {
-                    setDraftText(e.target.value);
-                    setSendError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      handleSendMessage();
-                    }
-                  }}
-                  placeholder="Type an encrypted message..."
-                  className="flex-1 max-h-32 resize-none rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                />
-                <button
-                  type="submit"
-                  disabled={sending || !draftText.trim()}
-                  aria-label="Send message"
-                  className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+              {/* Bottom Composer OR Block Banner */}
+              {conversationBlocked ? (
+                <div className="px-4 py-4 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 shrink-0 text-center">
+                  {activeThread.blockedByMe ? (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleBlockPeer(activeThread)}
+                      className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                    >
+                      <Ban className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                      <span>You blocked this user. Tap to unblock.</span>
+                    </button>
+                  ) : (
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      You cannot reply to this conversation.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleSendMessage}
+                  className="px-3 sm:px-4 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-end gap-2 shrink-0"
                 >
-                  <Send className="h-4 w-4" />
-                </button>
-              </form>
+                  <textarea
+                    ref={inputRef}
+                    rows={1}
+                    maxLength={2000}
+                    value={draftText}
+                    onChange={(e) => {
+                      setDraftText(e.target.value);
+                      setSendError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendMessage();
+                      }
+                    }}
+                    placeholder="Type an encrypted message..."
+                    className="flex-1 max-h-32 resize-none rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sending || !draftText.trim()}
+                    aria-label="Send message"
+                    className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                  >
+                    <Send className="h-4 w-4" />
+                  </button>
+                </form>
+              )}
             </>
           )}
         </section>
       </div>
+
+      {/* Transient toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-50 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-medium shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
 
       {/* Modals */}
       <NewChatModal
@@ -836,6 +1225,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       <ProfileSettingsModal
         isOpen={showSettings}
         profile={profile}
+        threads={threads}
         emailVerified={emailVerified}
         theme={theme}
         viewportMode={viewportMode}
@@ -854,6 +1244,37 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         onClose={() => setShowSecurity(false)}
         onPassphraseUpdated={() => setCryptoRevision((r) => r + 1)}
       />
+
+      <ReportUserModal
+        isOpen={showReport}
+        reporter={profile}
+        thread={activeThread}
+        onClose={() => setShowReport(false)}
+        onSubmitted={() => showToast('Report submitted to Admin Panel.')}
+      />
+
+      {lockModalState && (
+        <ChatLockModal
+          isOpen={true}
+          mode={lockModalState.mode}
+          peerName={lockModalState.thread.peerName}
+          existingLock={lockedChatsMap[lockModalState.thread.chatId] ?? null}
+          onClose={() => setLockModalState(null)}
+          onUnlocked={() => {
+            const targetId = lockModalState.thread.chatId;
+            setUnlockedChatIds((prev) => {
+              const next = new Set(prev);
+              next.add(targetId);
+              return next;
+            });
+            if (lockModalState.openAfterUnlock) {
+              setActiveChatId(targetId);
+            }
+          }}
+          onSaveLock={(entry) => handleSaveChatLock(lockModalState.thread.chatId, entry)}
+          onRemoveLock={() => handleRemoveChatLock(lockModalState.thread.chatId)}
+        />
+      )}
     </div>
   );
 };

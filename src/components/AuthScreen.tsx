@@ -23,7 +23,9 @@ import {
 import { auth } from '../lib/firebaseConfig';
 import { getFriendlyAuthError } from '../lib/firestoreErrors';
 import type { ThemeMode } from '../types/chat';
+import { useBackHandler } from '../hooks/useBackNavigation';
 import { BrandLogo } from './BrandLogo';
+import { LegalModal, type LegalTab } from './LegalModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle } from './ViewportControls';
 
@@ -50,6 +52,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
 
   const switchTab = (next: AuthTab) => {
     setTab(next);
@@ -57,6 +60,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setSuccess(null);
     onClearBlockedNotice?.();
   };
+
+  const { requestBack: requestResetBack } = useBackHandler(
+    'auth-reset',
+    tab === 'reset',
+    () => switchTab('login')
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -140,11 +149,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 Email-only onboarding · Zero phone numbers
               </p>
               <h1 className="mt-4 font-display text-3xl xl:text-4xl font-bold leading-tight tracking-tight text-balance">
-                Private conversations powered by your own 10-digit NR Number.
+                Private conversations powered by your 10-Digit NR Virtual ID.
               </h1>
               <p className="mt-4 text-sm leading-relaxed text-slate-300 max-w-md">
-                Sign up with any email address, claim a permanent virtual 10-digit ID, and send
-                blazing-fast text messages encrypted directly on your device.
+                Sign up with any email address, claim a permanent 10-Digit NR Virtual ID (App-only
+                ID, not a telecom/SIM mobile number), and send text messages encrypted directly on
+                your device.
               </p>
             </div>
 
@@ -154,9 +164,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <Hash className="h-4 w-4" />
                 </div>
                 <div>
-                  <h2 className="text-sm font-semibold text-white">Unique 10-digit virtual identity</h2>
+                  <h2 className="text-sm font-semibold text-white">App-only 10-Digit NR Virtual ID</h2>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    Pick from suggestions or claim a custom 10-digit number locked permanently to you.
+                    Not a telecom/SIM mobile number — claim a custom app-only ID locked to you.
                   </p>
                 </div>
               </div>
@@ -215,7 +225,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={() => switchTab('login')}
+                onClick={requestResetBack}
                 className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white mb-6 w-fit"
               >
                 <ArrowLeft className="h-4 w-4" />
@@ -235,7 +245,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 {tab === 'login'
                   ? 'Enter your email address and password to open your chats.'
                   : tab === 'signup'
-                  ? 'No phone number required. Claim your 10-digit NR Number right after.'
+                  ? 'No phone number required. Claim your 10-Digit NR Virtual ID (app-only ID) next.'
                   : 'We will email you a secure link to reset your account password.'}
               </p>
             </div>
@@ -392,12 +402,39 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </button>
             </form>
 
-            <p className="mt-6 text-center text-xs text-slate-500 dark:text-slate-400">
-              End-to-end encrypted text messaging · Powered by Firebase Auth & Firestore
-            </p>
+            <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800/80 text-center space-y-2">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                End-to-end encrypted text messaging · App-only NR Virtual IDs
+              </p>
+              <div className="flex items-center justify-center gap-3 text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => setLegalTab('privacy')}
+                  className="text-slate-600 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors"
+                >
+                  Privacy Policy
+                </button>
+                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLegalTab('terms')}
+                  className="text-slate-600 hover:text-emerald-600 dark:text-slate-400 dark:hover:text-emerald-400 transition-colors"
+                >
+                  Terms of Service
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </main>
+
+      <LegalModal
+        isOpen={legalTab !== null}
+        initialTab={legalTab ?? 'privacy'}
+        onClose={() => setLegalTab(null)}
+      />
     </div>
   );
 };
