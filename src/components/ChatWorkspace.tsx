@@ -216,10 +216,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   >(new Map());
   const activeThreadRef = useRef<DecryptedChatThread | null>(null);
   const peerProfileCacheRef = useRef<
-    Map<
-      string,
-      { displayName: string; nrNumber: string; exists: boolean; checkedAt: number }
-    >
+    Map<string, { displayName: string; nrNumber: string; checkedAt: number }>
   >(new Map());
   const usersReadDeniedRef = useRef<boolean>(false);
   const clearedAtByChatRef = useRef<Map<string, number>>(new Map());
@@ -398,110 +395,94 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       peerUid: string,
       fallbackName: string,
       fallbackNumber: string
-    ): Promise<{ exists: boolean; displayName: string; nrNumber: string }> => {
+    ): Promise<{ displayName: string; nrNumber: string }> => {
       const now = Date.now();
+      const cleanFallbackNr = normalizeNrNumber(fallbackNumber);
       const cached = peerProfileCacheRef.current.get(peerUid);
-      const ttlMs = cached?.exists === false ? 15_000 : PEER_CACHE_TTL_MS;
-      if (cached && now - cached.checkedAt < ttlMs) {
+      if (cached && now - cached.checkedAt < PEER_CACHE_TTL_MS) {
         return {
-          exists: cached.exists,
           displayName: cached.displayName || fallbackName,
-          nrNumber: cached.nrNumber || fallbackNumber,
+          nrNumber: cached.nrNumber || cleanFallbackNr,
         };
       }
 
-      const cleanFallbackNr = normalizeNrNumber(fallbackNumber);
-
-      // Primary lookup: users/{peerUid} (works when Admin or when rules allow cross-user reads)
+      // Enrich display name & 10-digit NR ID from users/{peerUid} (never hides the row on miss/delay)
       if (!usersReadDeniedRef.current || isAdmin) {
         try {
           const userSnap = await getDoc(doc(db, 'users', peerUid));
-          if (!userSnap.exists()) {
+          if (userSnap.exists()) {
+            const userData = userSnap.data() as {
+              displayName?: string;
+              name?: string;
+              nrNumber?: string;
+            };
+            const resolvedName = (
+              userData.displayName ||
+              userData.name ||
+              fallbackName ||
+              (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User')
+            ).trim();
+            const resolvedNr = normalizeNrNumber(userData.nrNumber || cleanFallbackNr);
             peerProfileCacheRef.current.set(peerUid, {
-              exists: false,
-              displayName: fallbackName,
-              nrNumber: cleanFallbackNr,
+              displayName: resolvedName,
+              nrNumber: resolvedNr,
               checkedAt: now,
             });
-            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
+            return { displayName: resolvedName, nrNumber: resolvedNr };
           }
-          const userData = userSnap.data() as {
-            displayName?: string;
-            name?: string;
-            nrNumber?: string;
-            isDeleted?: boolean;
-            status?: string;
+          // Briefly missing during sync delay: keep row visible using fallback NR ID / name
+          return {
+            displayName:
+              fallbackName ||
+              (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User'),
+            nrNumber: cleanFallbackNr,
           };
-          if (userData.isDeleted === true || userData.status === 'deleted') {
-            peerProfileCacheRef.current.set(peerUid, {
-              exists: false,
-              displayName: fallbackName,
-              nrNumber: cleanFallbackNr,
-              checkedAt: now,
-            });
-            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
-          }
-          const resolvedName = (userData.displayName || userData.name || fallbackName || 'NR User').trim();
-          const resolvedNr = normalizeNrNumber(userData.nrNumber || cleanFallbackNr);
-          peerProfileCacheRef.current.set(peerUid, {
-            exists: true,
-            displayName: resolvedName,
-            nrNumber: resolvedNr,
-            checkedAt: now,
-          });
-          return { exists: true, displayName: resolvedName, nrNumber: resolvedNr };
         } catch (err) {
           const code = String((err as { code?: string })?.code ?? '').toLowerCase();
           if (code.includes('permission-denied')) {
             usersReadDeniedRef.current = true;
           } else {
-            // Network/transient error: keep existing row visible with fallback data
-            return { exists: true, displayName: fallbackName || 'NR User', nrNumber: cleanFallbackNr };
+            return {
+              displayName:
+                fallbackName ||
+                (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User'),
+              nrNumber: cleanFallbackNr,
+            };
           }
         }
       }
 
-      // Fallback lookup for normal users when users/{peerUid} is private: verify via numbers/{nrNumber}
+      // Fallback enrichment for normal users when users/{peerUid} is private: read numbers/{nrNumber}
       if (isValidTenDigitNumber(cleanFallbackNr)) {
         try {
           const numSnap = await getDoc(doc(db, 'numbers', cleanFallbackNr));
-          if (!numSnap.exists()) {
-            peerProfileCacheRef.current.set(peerUid, {
-              exists: false,
-              displayName: fallbackName,
-              nrNumber: cleanFallbackNr,
-              checkedAt: now,
-            });
-            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
+          if (numSnap.exists()) {
+            const numData = numSnap.data() as NumberClaim;
+            if (!numData.isReserved && numData.ownerUid === peerUid) {
+              const resolvedName = (
+                numData.displayName ||
+                fallbackName ||
+                formatNrNumber(cleanFallbackNr)
+              ).trim();
+              peerProfileCacheRef.current.set(peerUid, {
+                displayName: resolvedName,
+                nrNumber: cleanFallbackNr,
+                checkedAt: now,
+              });
+              return { displayName: resolvedName, nrNumber: cleanFallbackNr };
+            }
           }
-          const numData = numSnap.data() as NumberClaim;
-          if (
-            numData.isReserved === true ||
-            (isValidAuthUid(numData.ownerUid) && numData.ownerUid !== peerUid)
-          ) {
-            peerProfileCacheRef.current.set(peerUid, {
-              exists: false,
-              displayName: fallbackName,
-              nrNumber: cleanFallbackNr,
-              checkedAt: now,
-            });
-            return { exists: false, displayName: fallbackName, nrNumber: cleanFallbackNr };
-          }
-          const resolvedName = (numData.displayName || fallbackName || 'NR User').trim();
-          peerProfileCacheRef.current.set(peerUid, {
-            exists: true,
-            displayName: resolvedName,
-            nrNumber: cleanFallbackNr,
-            checkedAt: now,
-          });
-          return { exists: true, displayName: resolvedName, nrNumber: cleanFallbackNr };
         } catch {
-          // Transient or permission error: never falsely hide active conversation
-          return { exists: true, displayName: fallbackName || 'NR User', nrNumber: cleanFallbackNr };
+          // Never hide or fail chat rows on lookup delays
         }
       }
 
-      return { exists: true, displayName: fallbackName || 'NR User', nrNumber: cleanFallbackNr };
+      return {
+        displayName:
+          fallbackName ||
+          (isValidTenDigitNumber(cleanFallbackNr) ? formatNrNumber(cleanFallbackNr) : 'NR User'),
+        nrNumber: cleanFallbackNr,
+      };
     };
 
     const unsubscribe = onSnapshot(
@@ -527,29 +508,23 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }
               const sortedIds = [uid, peerUid].sort();
               const resolvedChatId = getChatId(uid, peerUid);
-              // Filter out only chats where hiddenFor includes currentUser.uid (unless currently opened)
-              if (
-                Array.isArray(thread.hiddenFor) &&
-                thread.hiddenFor.includes(uid) &&
-                activeChatIdRef.current !== resolvedChatId
-              ) {
-                return null;
-              }
 
-              const fallbackName = thread.participantNames?.[peerUid] || 'NR User';
+              // Never hide chats by default based on hiddenFor or missing/delayed profile lookups.
+              // Rows are removed only when Admin permanently deletes the chats/{chatId} document.
+              const fallbackName = thread.participantNames?.[peerUid] || '';
               const fallbackNumber = thread.participantNumbers?.[peerUid] || '';
               const livePeer = await resolveLivePeerProfile(
                 peerUid,
                 fallbackName,
                 fallbackNumber
               );
-              // Hide stale rows immediately if the peer account was permanently deleted by Admin
-              if (!livePeer.exists) {
-                return null;
-              }
 
-              const peerName = livePeer.displayName || fallbackName || 'NR User';
               const peerNumber = livePeer.nrNumber || fallbackNumber;
+              const cleanPeerNr = normalizeNrNumber(peerNumber);
+              const peerName =
+                livePeer.displayName ||
+                fallbackName ||
+                (isValidTenDigitNumber(cleanPeerNr) ? formatNrNumber(cleanPeerNr) : 'NR User');
               const isLocked = Boolean(lockedChatsMap[resolvedChatId]);
               const blockedBy = thread.blockedBy ?? [];
               const blockedByMe = blockedBy.includes(uid) || blockedUsersList.includes(peerUid);
