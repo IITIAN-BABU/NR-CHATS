@@ -226,6 +226,7 @@ function AppInner() {
             return;
           }
 
+          setBlockedNotice(null);
           setProfile(data);
           setProfileLoading(false);
         },
