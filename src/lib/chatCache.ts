@@ -292,3 +292,60 @@ export function purgeDeletedEntityFromAllCaches(
     // Ignore storage access errors
   }
 }
+
+/**
+ * Clears unprotected threads across all nr_chats_cache_* localStorage entries
+ * while keeping any chat whose chatId is listed in excludedChatIds.
+ */
+export function clearUnprotectedChatCaches(excludedChatIds: string[] = []): number {
+  let clearedKeys = 0;
+  try {
+    const protectedSet = new Set(excludedChatIds);
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CHAT_CACHE_PREFIX)) {
+        keys.push(k);
+      }
+    }
+
+    for (const key of keys) {
+      if (protectedSet.size === 0) {
+        localStorage.removeItem(key);
+        clearedKeys += 1;
+        continue;
+      }
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as Partial<StoredCachePayload> | null;
+        if (!parsed || !Array.isArray(parsed.threads)) {
+          localStorage.removeItem(key);
+          clearedKeys += 1;
+          continue;
+        }
+        const kept = parsed.threads.filter((item) => item?.chatId && protectedSet.has(item.chatId));
+        if (kept.length === 0) {
+          localStorage.removeItem(key);
+          clearedKeys += 1;
+        } else if (kept.length !== parsed.threads.length) {
+          localStorage.setItem(
+            key,
+            JSON.stringify({
+              savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+              threads: kept,
+            })
+          );
+          clearedKeys += 1;
+        }
+      } catch {
+        localStorage.removeItem(key);
+        clearedKeys += 1;
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return clearedKeys;
+}
+

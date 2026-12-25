@@ -308,6 +308,18 @@ service cloud.firestore {
         );
     }
 
+    function isImageMessagePayload(data) {
+      return (('type' in data) && data.type == 'image')
+        || (('imageData' in data) && data.imageData != null);
+    }
+
+    function areImagesAllowedByConfig() {
+      return isAdmin()
+        || !exists(/databases/$(database)/documents/appConfig/controls)
+        || !('imagesEnabled' in get(/databases/$(database)/documents/appConfig/controls).data)
+        || get(/databases/$(database)/documents/appConfig/controls).data.imagesEnabled != false;
+    }
+
     // ---------------------------------------------------------
     // /users/{uid} — Private Profiles (anti-spoofing, ban/delete enforcement)
     // ---------------------------------------------------------
@@ -478,6 +490,7 @@ service cloud.firestore {
           && (!('blockedBy' in get(/databases/$(database)/documents/chats/$(chatId)).data)
               || get(/databases/$(database)/documents/chats/$(chatId)).data.blockedBy.size() == 0)
           && isValidEncryptedMessage(incoming(), chatId, messageId)
+          && (!isImageMessagePayload(incoming()) || areImagesAllowedByConfig())
           && incoming().senderId == request.auth.uid
           && messageTargetUid(incoming()) in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
           && incoming().status == 'sent'
@@ -643,9 +656,10 @@ service cloud.firestore {
         && isAdmin()
         && incoming().keys().hasOnly([
           'action', 'targetUid', 'deletedBy', 'deletedAt',
-          'deletedChatsCount', 'deletedMessagesCount'
+          'deletedChatsCount', 'deletedMessagesCount',
+          'mode', 'skippedChatsCount', 'deletedFilesCount', 'excludedChatIdsCount'
         ])
-        && incoming().action == 'PERMANENT_DELETE'
+        && incoming().action in ['PERMANENT_DELETE', 'STORAGE_CLEAN']
         && incoming().deletedAt == request.time;
       allow update, delete: if false;
     }

@@ -49,7 +49,6 @@ import {
   MoreVertical,
   Phone,
   Search,
-  Send,
   Settings,
   Shield,
   Square,
@@ -57,6 +56,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { ChatComposer, type ChatComposerHandle } from './ChatComposer';
 import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import { useIncomingMessageNotifier } from '../hooks/useIncomingMessageNotifier';
 import { useWebRTCCall } from '../hooks/useWebRTCCall';
@@ -65,6 +65,7 @@ import {
   DEFAULT_APP_CONTROLS,
   IMAGE_DISABLED_MESSAGE,
   VIDEO_CALLS_DISABLED_MESSAGE,
+  fetchLatestImagesEnabled,
   subscribeAppControls,
   type AppControls,
 } from '../lib/appControls';
@@ -77,13 +78,7 @@ import {
   resolveMessageImageSrc,
   resolvePeerUid,
 } from '../lib/crypto';
-import {
-  compressImage,
-  type CompressedImageResult,
-  DEFAULT_MAX_BYTES,
-  DEFAULT_MAX_DIMENSION,
-  formatBytes,
-} from '../lib/imageCompression';
+import type { CompressedImageResult } from '../lib/imageCompression';
 import { auth, db } from '../lib/firebaseConfig';
 import { readCachedThreads, writeCachedThreads } from '../lib/chatCache';
 import { getFriendlyFirestoreError, handleFirestoreError, OperationType } from '../lib/firestoreErrors';
@@ -737,7 +732,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [emptyNrInput, setEmptyNrInput] = useState('');
   const [searchLookupBusy, setSearchLookupBusy] = useState(false);
   const [searchLookupError, setSearchLookupError] = useState<string | null>(null);
-  const [draftText, setDraftText] = useState('');
   const [sendingCount, setSendingCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [copiedOwn, setCopiedOwn] = useState(false);
@@ -767,10 +761,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
   const [messagesSyncNonce, setMessagesSyncNonce] = useState(0);
-  const [pendingImage, setPendingImage] = useState<CompressedImageResult | null>(null);
-  const [imageCompressing, setImageCompressing] = useState(false);
   const [appControls, setAppControls] = useState<AppControls>(() => ({ ...DEFAULT_APP_CONTROLS }));
   const imagesEnabled = appControls.imagesEnabled;
+  const imagesEnabledRef = useRef(imagesEnabled);
+  useEffect(() => {
+    imagesEnabledRef.current = imagesEnabled;
+  }, [imagesEnabled]);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; caption?: string } | null>(null);
   const [permDeleteTarget, setPermDeleteTarget] = useState<
     | { mode: 'single'; msg: DecryptedMessageView }
@@ -791,9 +787,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const shellRef = useRef<HTMLDivElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<ChatComposerHandle | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
+  const decryptedCacheRef = useRef<
+    Map<
+      string,
+      {
+        plaintext: string;
+        decryptedOk: boolean;
+        resolvedImageData?: string;
+        resolvedImageUrl?: string;
+      }
+    >
+  >(new Map());
+  const decryptedCacheRevRef = useRef<number>(cryptoRevision);
   const longPressTimerRef = useRef<number | null>(null);
   const msgLongPressTimerRef = useRef<number | null>(null);
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -1654,7 +1661,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               typeof m.imageData === 'string' && isValidImageSource(m.imageData)
                 ? m.imageData.trim()
                 : undefined;
-            const resolvedImageUrl =
+            let resolvedImageUrl =
               typeof m.imageUrl === 'string' && isValidImageSource(m.imageUrl)
                 ? m.imageUrl.trim()
                 : undefined;
@@ -1672,9 +1679,45 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             const hasValidImage = Boolean(resolvedImageData || resolvedImageUrl);
             const isImageDoc = m.type === 'image' || hasValidImage;
 
+            if (decryptedCacheRevRef.current !== cryptoRevision) {
+              decryptedCacheRef.current.clear();
+              decryptedCacheRevRef.current = cryptoRevision;
+            }
+            const decryptCacheKey =
+              m.ciphertext && m.iv
+                ? `${effectiveChatId}|${msgId}|${m.ciphertext}|${m.iv}|${cryptoRevision}`
+                : '';
+            const cachedDecrypt = decryptCacheKey
+              ? decryptedCacheRef.current.get(decryptCacheKey)
+              : undefined;
+
+            const setDecryptCache = (entry: {
+              plaintext: string;
+              decryptedOk: boolean;
+              resolvedImageData?: string;
+              resolvedImageUrl?: string;
+            }) => {
+              if (!decryptCacheKey) return;
+              if (!entry.decryptedOk && docSnap.metadata.hasPendingWrites) return;
+              decryptedCacheRef.current.set(decryptCacheKey, entry);
+              if (decryptedCacheRef.current.size > 600) {
+                const oldest = decryptedCacheRef.current.keys().next().value;
+                if (oldest) decryptedCacheRef.current.delete(oldest);
+              }
+            };
+
             if (m.isDeletedForEveryone) {
               plaintext = 'This message was deleted';
               decryptedOk = true;
+            } else if (cachedDecrypt) {
+              plaintext = cachedDecrypt.plaintext;
+              decryptedOk = cachedDecrypt.decryptedOk;
+              if (!resolvedImageData && cachedDecrypt.resolvedImageData) {
+                resolvedImageData = cachedDecrypt.resolvedImageData;
+              }
+              if (!resolvedImageUrl && cachedDecrypt.resolvedImageUrl) {
+                resolvedImageUrl = cachedDecrypt.resolvedImageUrl;
+              }
             } else if (isImageDoc) {
               if (m.ciphertext && m.iv) {
                 if (isValidImageSource(m.ciphertext)) {
@@ -1726,6 +1769,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     }
                   }
                 }
+                setDecryptCache({
+                  plaintext,
+                  decryptedOk,
+                  resolvedImageData,
+                  resolvedImageUrl,
+                });
               } else {
                 plaintext = plainCaption;
                 decryptedOk = true;
@@ -1765,6 +1814,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 resolvedImageData = plaintext.trim();
                 plaintext = plainCaption;
               }
+              setDecryptCache({
+                plaintext,
+                decryptedOk,
+                resolvedImageData,
+                resolvedImageUrl,
+              });
             } else if (typeof m.text === 'string' && m.text.length > 0) {
               plaintext = m.text;
               decryptedOk = true;
@@ -1939,7 +1994,35 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         // Sort safely on the client using createdAt?.toMillis?.() ?? Date.now()
         visibleMerged.sort((a, b) => a.orderMs - b.orderMs);
 
-        setMessages(dedupeMessagesList(visibleMerged.map((entry) => entry.view)));
+        const nextList = dedupeMessagesList(visibleMerged.map((entry) => entry.view));
+        setMessages((prev) => {
+          if (prev.length === 0) return nextList;
+          const prevById = new Map<string, DecryptedMessageView>();
+          for (const p of prev) prevById.set(p.id, p);
+          let changed = prev.length !== nextList.length;
+          const reconciled = nextList.map((item, idx) => {
+            const old = prevById.get(item.id);
+            if (
+              old &&
+              old.status === item.status &&
+              old.plaintext === item.plaintext &&
+              old.decryptedOk === item.decryptedOk &&
+              old.imageData === item.imageData &&
+              old.imageUrl === item.imageUrl &&
+              old.isDeletedForEveryone === item.isDeletedForEveryone &&
+              old.deletedFor?.length === item.deletedFor?.length &&
+              old.readAt === item.readAt &&
+              old.deliveredAt === item.deliveredAt &&
+              old.createdAt === item.createdAt
+            ) {
+              if (prev[idx] !== old) changed = true;
+              return old;
+            }
+            changed = true;
+            return item;
+          });
+          return changed ? reconciled : prev;
+        });
         setMessagesLoading(false);
       },
       (error) => {
@@ -2128,10 +2211,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         shell.style.bottom = '0px';
       }
 
-      if (
-        isNearBottomRef.current ||
-        document.activeElement === inputRef.current
-      ) {
+      if (isNearBottomRef.current || composerRef.current?.isFocused()) {
         scrollToLatestMessage('auto');
       }
     };
@@ -2600,7 +2680,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setSearchLookupError(null);
       setPendingThread(optimisticThread);
       setActiveChatId(chatId);
-      window.setTimeout(() => inputRef.current?.focus(), 60);
+      window.setTimeout(() => composerRef.current?.focus(), 60);
     },
     [profile.displayName, profile.nrNumber, blockedUsersList, lockedChatsMap]
   );
@@ -2707,183 +2787,131 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     });
   }, []);
 
-  // Immediately clear any selected/compressing photo if Admin disables image sending
-  useEffect(() => {
-    if (!imagesEnabled) {
-      setPendingImage(null);
-      setImageCompressing(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-    }
-  }, [imagesEnabled]);
-
-  const handlePickImage = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      e.target.value = '';
-      if (!imagesEnabled) {
-        showToast(IMAGE_DISABLED_MESSAGE);
-        return;
-      }
-      if (!file) return;
-      if (!file.type || !file.type.startsWith('image/')) {
-        showToast('Please select a valid image file.');
-        return;
-      }
-
-      setImageCompressing(true);
-      setPendingImage(null);
-      try {
-        const compressed = await compressImage(file, DEFAULT_MAX_DIMENSION, DEFAULT_MAX_BYTES);
-        setPendingImage(compressed);
-        if (compressed.exceedsCap) {
-          showToast(
-            `Image is still too large (${formatBytes(compressed.compressedBytes)}). Max allowed is 250 KB.`
-          );
-        }
-      } catch (err) {
-        console.error('[NR CHATS] Image compression failed:', err);
-        showToast('Could not process this image. Please try another photo.');
-      } finally {
-        setImageCompressing(false);
-      }
-    },
-    [imagesEnabled, showToast]
-  );
-
   const handleOpenImageLightbox = useCallback((src: string, caption?: string) => {
     setLightboxImage({ src, caption });
   }, []);
 
-  const handleSendMessage = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!activeThread) return;
-    const activeStatus = activeChatId ? peerStatusByChatId[activeChatId] : undefined;
-    if (activeStatus?.status === 'deleted' || activeStatus?.status === 'replaced') {
-      showToast(
-        activeStatus.status === 'replaced'
-          ? 'This account was replaced by a new account. Tap "Message New Account" below to start a fresh chat.'
-          : 'This account no longer exists. Start a fresh chat using their new 10-Digit NR Virtual ID.'
-      );
-      return;
-    }
-    if (
-      profile.isBlocked === true ||
-      profile.status === 'banned' ||
-      profile.status === 'deleted' ||
-      profile.isDeleted === true
-    ) {
-      showToast('Your account cannot send messages right now.');
-      return;
-    }
-    if (activeThread.blockedByMe || activeThread.blockedByPeer) {
-      showToast('Messaging is disabled for this blocked conversation.');
-      return;
-    }
+  const handleComposerFocus = useCallback(() => {
+    if (!isNearBottomRef.current) return;
+    window.setTimeout(() => {
+      if (isNearBottomRef.current) {
+        scrollToLatestMessage('auto');
+      }
+    }, 120);
+  }, [scrollToLatestMessage]);
 
-    if (imageCompressing) {
-      showToast('Please wait for image compression to finish.');
-      return;
-    }
-    const imageToSend = pendingImage;
-    if (imageToSend && !imagesEnabled) {
-      setPendingImage(null);
-      showToast(IMAGE_DISABLED_MESSAGE);
-      return;
-    }
-    if (imageToSend?.exceedsCap) {
-      showToast('Image exceeds the 250 KB safe limit. Please pick a smaller photo.');
-      return;
-    }
+  const handleSendMessage = useCallback(
+    (rawText: string, imageToSend: CompressedImageResult | null): boolean => {
+      if (!activeThread) return false;
+      const activeStatus = activeChatId ? peerStatusByChatId[activeChatId] : undefined;
+      if (activeStatus?.status === 'deleted' || activeStatus?.status === 'replaced') {
+        showToast(
+          activeStatus.status === 'replaced'
+            ? 'This account was replaced by a new account. Tap "Message New Account" below to start a fresh chat.'
+            : 'This account no longer exists. Start a fresh chat using their new 10-Digit NR Virtual ID.'
+        );
+        return false;
+      }
+      if (
+        profile.isBlocked === true ||
+        profile.status === 'banned' ||
+        profile.status === 'deleted' ||
+        profile.isDeleted === true
+      ) {
+        showToast('Your account cannot send messages right now.');
+        return false;
+      }
+      if (activeThread.blockedByMe || activeThread.blockedByPeer) {
+        showToast('Messaging is disabled for this blocked conversation.');
+        return false;
+      }
 
-    const text = draftText.trim();
-    if (!text && !imageToSend) {
-      inputRef.current?.focus({ preventScroll: true });
-      return;
-    }
-    if (text.length > 2000) {
-      showToast('Message is too long (maximum 2,000 characters).');
-      inputRef.current?.focus({ preventScroll: true });
-      return;
-    }
+      if (imageToSend && !imagesEnabledRef.current) {
+        composerRef.current?.clearPendingImage();
+        showToast(IMAGE_DISABLED_MESSAGE);
+        return false;
+      }
+      if (imageToSend?.exceedsCap) {
+        showToast('Image exceeds the 250 KB safe limit. Please pick a smaller photo.');
+        return false;
+      }
 
-    // Verify auth.currentUser?.uid and peerUid exist and are not equal
-    const myUid = auth.currentUser?.uid || '';
-    const targetThread = activeThread;
-    const peerUid = resolvePeerUid(myUid || profile.uid, targetThread, activeChatId ?? undefined) || '';
+      const text = rawText.trim();
+      if (!text && !imageToSend) {
+        return false;
+      }
+      if (text.length > 2000) {
+        showToast('Message is too long (maximum 2,000 characters).');
+        return false;
+      }
 
-    if (!myUid || !peerUid || myUid === peerUid) {
-      console.error('Cannot send message: invalid participant UIDs.', {
-        chatId: activeChatId,
-        hasMyUid: Boolean(myUid),
-        hasPeerUid: Boolean(peerUid),
+      // Verify auth.currentUser?.uid and peerUid exist and are not equal
+      const myUid = auth.currentUser?.uid || '';
+      const targetThread = activeThread;
+      const peerUid = resolvePeerUid(myUid || profile.uid, targetThread, activeChatId ?? undefined) || '';
+
+      if (!myUid || !peerUid || myUid === peerUid) {
+        console.error('Cannot send message: invalid participant UIDs.', {
+          chatId: activeChatId,
+          hasMyUid: Boolean(myUid),
+          hasPeerUid: Boolean(peerUid),
+        });
+        showToast('Could not send message. Please sign in and reopen the chat.');
+        return false;
+      }
+
+      // Step B: Compute chatId = [myUid, peerUid].sort().join('_')
+      const sortedIds = [myUid, peerUid].sort();
+      const chatId = getChatId(myUid, peerUid);
+      if (activeChatId !== chatId) {
+        setActiveChatId(chatId);
+      }
+
+      // Optimistic pending entry so the bubble shows immediately without blinking/blurring
+      const tempId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const localOrderMs = Date.now();
+      const optimisticMsg: DecryptedMessageView = imageToSend
+        ? {
+            id: tempId,
+            chatId,
+            senderId: myUid,
+            recipientId: peerUid,
+            receiverId: peerUid,
+            type: 'image',
+            imageData: imageToSend.dataUrl,
+            ...(text ? { text } : {}),
+            status: 'sent',
+            createdAt: null,
+            plaintext: text,
+            decryptedOk: true,
+          }
+        : {
+            id: tempId,
+            chatId,
+            senderId: myUid,
+            recipientId: peerUid,
+            receiverId: peerUid,
+            text,
+            status: 'sent',
+            createdAt: null,
+            plaintext: text,
+            decryptedOk: true,
+          };
+
+      pendingMessagesRef.current.set(tempId, {
+        chatId,
+        view: optimisticMsg,
+        localOrderMs,
       });
-      showToast('Could not send message. Please sign in and reopen the chat.');
-      return;
-    }
+      setMessages((prev) => (prev.some((m) => m.id === tempId) ? prev : [...prev, optimisticMsg]));
 
-    // Step B: Compute chatId = [myUid, peerUid].sort().join('_')
-    const sortedIds = [myUid, peerUid].sort();
-    const chatId = getChatId(myUid, peerUid);
-    if (activeChatId !== chatId) {
-      setActiveChatId(chatId);
-    }
+      forceNextScrollRef.current = true;
+      isNearBottomRef.current = true;
+      window.requestAnimationFrame(() => {
+        scrollToLatestMessage('smooth');
+      });
 
-    // Optimistic pending entry so the bubble shows immediately without blinking/blurring
-    const tempId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const localOrderMs = Date.now();
-    const optimisticMsg: DecryptedMessageView = imageToSend
-      ? {
-          id: tempId,
-          chatId,
-          senderId: myUid,
-          recipientId: peerUid,
-          receiverId: peerUid,
-          type: 'image',
-          imageData: imageToSend.dataUrl,
-          ...(text ? { text } : {}),
-          status: 'sent',
-          createdAt: null,
-          plaintext: text,
-          decryptedOk: true,
-        }
-      : {
-          id: tempId,
-          chatId,
-          senderId: myUid,
-          recipientId: peerUid,
-          receiverId: peerUid,
-          text,
-          status: 'sent',
-          createdAt: null,
-          plaintext: text,
-          decryptedOk: true,
-        };
-
-    pendingMessagesRef.current.set(tempId, {
-      chatId,
-      view: optimisticMsg,
-      localOrderMs,
-    });
-    setMessages((prev) => (prev.some((m) => m.id === tempId) ? prev : [...prev, optimisticMsg]));
-
-    forceNextScrollRef.current = true;
-    isNearBottomRef.current = true;
-    setDraftText('');
-    if (imageToSend) {
-      setPendingImage(null);
-    }
-    if (inputRef.current) {
-      inputRef.current.style.height = 'auto';
-      inputRef.current.focus({ preventScroll: true });
-    }
-    window.requestAnimationFrame(() => {
-      scrollToLatestMessage('smooth');
-      inputRef.current?.focus({ preventScroll: true });
-    });
-
-    setSendingCount((c) => c + 1);
+      setSendingCount((c) => c + 1);
 
     // Ensure parent chat doc exists BEFORE writing the message document
     sendChainRef.current = sendChainRef.current
@@ -2893,6 +2921,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             throw Object.assign(new Error('Sign-in required to send messages.'), {
               code: 'unauthenticated',
             });
+          }
+
+          if (imageToSend) {
+            const latestAllowed = await fetchLatestImagesEnabled(imagesEnabledRef.current);
+            if (!latestAllowed || !imagesEnabledRef.current) {
+              pendingMessagesRef.current.delete(tempId);
+              setMessages((prev) => prev.filter((m) => m.id !== tempId));
+              composerRef.current?.clearPendingImage();
+              if (text) {
+                composerRef.current?.restoreDraft(text);
+              }
+              imagesEnabledRef.current = false;
+              setAppControls((prev) => (prev.imagesEnabled ? { ...prev, imagesEnabled: false } : prev));
+              showToast(IMAGE_DISABLED_MESSAGE);
+              return;
+            }
           }
 
           const resolvedChatId = [myUid, peerUid].sort().join('_');
@@ -3041,14 +3085,29 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           console.error('Failed to send message:', err);
           pendingMessagesRef.current.delete(tempId);
           setMessages((prev) => prev.filter((m) => m.id !== tempId));
-          setDraftText((curr) => (curr ? curr : text));
+          composerRef.current?.restoreDraft(text);
           showToast(getFriendlyFirestoreError(err, 'Could not send message. Please try again.'));
         }
       })
       .finally(() => {
         setSendingCount((c) => Math.max(0, c - 1));
       });
-  };
+      return true;
+    },
+    [
+      activeChatId,
+      activeThread,
+      peerStatusByChatId,
+      profile.displayName,
+      profile.isBlocked,
+      profile.isDeleted,
+      profile.nrNumber,
+      profile.status,
+      profile.uid,
+      scrollToLatestMessage,
+      showToast,
+    ]
+  );
 
   const searchCleanNr = useMemo(() => searchTerm.replace(/\D/g, ''), [searchTerm]);
 
@@ -4597,115 +4656,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   )}
                 </div>
               ) : (
-                <form
-                  onSubmit={handleSendMessage}
-                  className="sticky bottom-0 z-10 shrink-0 w-full px-2.5 sm:px-4 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-[#f0f2f5] dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 space-y-2"
-                >
-                  {(imageCompressing || pendingImage) && (
-                    <div className="flex items-center gap-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 shadow-2xs">
-                      {imageCompressing ? (
-                        <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 py-1">
-                          <span className="h-4 w-4 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
-                          <span>Compressing...</span>
-                        </div>
-                      ) : pendingImage ? (
-                        <>
-                          <img
-                            src={pendingImage.dataUrl}
-                            alt="Selected image preview"
-                            className="h-14 w-14 shrink-0 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                              Photo ready to send
-                            </p>
-                            <p className="text-[11px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                              {formatBytes(pendingImage.originalBytes)} →{' '}
-                              {formatBytes(pendingImage.compressedBytes)}
-                            </p>
-                            {pendingImage.exceedsCap && (
-                              <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                                Exceeds 250 KB safe limit — choose a smaller image.
-                              </p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setPendingImage(null)}
-                            aria-label="Remove selected image"
-                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300 transition-colors"
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        </>
-                      ) : null}
-                    </div>
-                  )}
-
-                  <div className="flex items-end gap-2">
-                    {imagesEnabled && (
-                      <>
-                        <input
-                          ref={fileInputRef}
-                          type="file"
-                          accept="image/*"
-                          onChange={handlePickImage}
-                          className="hidden"
-                          aria-hidden="true"
-                        />
-                        <button
-                          type="button"
-                          disabled={imageCompressing}
-                          onClick={() => fileInputRef.current?.click()}
-                          aria-label="Attach photo"
-                          title="Send photo"
-                          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/50 dark:hover:text-emerald-400 disabled:opacity-45 transition-colors shadow-2xs"
-                        >
-                          <ImageIcon className="h-4 w-4" />
-                        </button>
-                      </>
-                    )}
-                    <textarea
-                      ref={inputRef}
-                      rows={1}
-                      maxLength={2000}
-                      enterKeyHint="send"
-                      value={draftText}
-                      onChange={(e) => {
-                        setDraftText(e.target.value);
-                        const el = e.currentTarget;
-                        el.style.height = 'auto';
-                        el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSendMessage();
-                        }
-                      }}
-                      onFocus={() => {
-                        window.setTimeout(() => {
-                          scrollToLatestMessage('auto');
-                        }, 120);
-                      }}
-                      placeholder={pendingImage ? 'Add a caption...' : 'Type a message'}
-                      className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-3xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 shadow-2xs"
-                    />
-                    <button
-                      type="submit"
-                      onMouseDown={(e) => e.preventDefault()}
-                      disabled={
-                        imageCompressing ||
-                        (!draftText.trim() && (!pendingImage || pendingImage.exceedsCap))
-                      }
-                      aria-label="Send message"
-                      data-sending={sendingCount > 0 ? 'true' : undefined}
-                      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed transition-all shadow-xs"
-                    >
-                      <Send className="h-4 w-4" />
-                    </button>
-                  </div>
-                </form>
+                <ChatComposer
+                  ref={composerRef}
+                  imagesEnabled={imagesEnabled}
+                  sendingCount={sendingCount}
+                  onSendMessage={handleSendMessage}
+                  onNotice={showToast}
+                  onInputFocus={handleComposerFocus}
+                />
               )}
             </>
           )}

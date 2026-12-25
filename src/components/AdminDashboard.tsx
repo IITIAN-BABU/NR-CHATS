@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sendEmailVerification } from 'firebase/auth';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
+  type DocumentData,
   type DocumentReference,
   getCountFromServer,
   getDoc,
@@ -13,9 +14,11 @@ import {
   onSnapshot,
   orderBy,
   query,
+  type QueryDocumentSnapshot,
   runTransaction,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -26,6 +29,7 @@ import {
   ArrowLeft,
   Ban,
   CheckCircle2,
+  Database,
   Eye,
   Flag,
   Hash,
@@ -52,6 +56,7 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
+import { AdminStorageCleaner } from './AdminStorageCleaner';
 import { purgeDeletedEntityFromAllCaches } from '../lib/chatCache';
 import {
   DEFAULT_APP_CONTROLS,
@@ -98,7 +103,22 @@ interface AdminDashboardProps {
 }
 
 type StatusFilter = 'all' | 'active' | 'banned_deleted';
-type AdminTab = 'users' | 'moderation' | 'chats';
+type AdminTab = 'users' | 'controls' | 'storage' | 'moderation' | 'chats';
+
+const USERS_PAGE_SIZE = 25;
+
+interface AdminLogEntry {
+  id: string;
+  action?: string;
+  mode?: string;
+  deletedBy?: string;
+  deletedAt?: { toMillis?: () => number; toDate?: () => Date } | null;
+  deletedChatsCount?: number;
+  skippedChatsCount?: number;
+  deletedMessagesCount?: number;
+  deletedFilesCount?: number;
+  targetUid?: string;
+}
 
 function getUserAccountStatus(u: UserProfile): UserAccountStatus {
   if (u.status === 'deleted' || u.isDeleted === true) return 'deleted';
@@ -129,7 +149,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const isStrictAdmin = isAdminEmail(currentUser.email);
   const [activeTab, setActiveTab] = useState<AdminTab>('users');
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [totalUsersCount, setTotalUsersCount] = useState<number>(0);
+  const [hasMoreUsers, setHasMoreUsers] = useState<boolean>(false);
+  const [loadingMoreUsers, setLoadingMoreUsers] = useState<boolean>(false);
+  const [lookupBusy, setLookupBusy] = useState<boolean>(false);
+  const lastUserDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
   const [reports, setReports] = useState<AbuseReport[]>([]);
+  const [adminLogs, setAdminLogs] = useState<AdminLogEntry[]>([]);
+  const [adminLogsLoading, setAdminLogsLoading] = useState<boolean>(false);
   const [claimedNumbersCount, setClaimedNumbersCount] = useState(0);
   const [chatThreadsCount, setChatThreadsCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -205,6 +232,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAuditError(null);
   }, []);
 
+  const { requestBack: requestControlsBack } = useBackHandler(
+    'admin-controls',
+    activeTab === 'controls',
+    () => setActiveTab('users')
+  );
+  const { requestBack: requestStorageBack } = useBackHandler(
+    'admin-storage',
+    activeTab === 'storage',
+    () => setActiveTab('users')
+  );
   const { requestBack: requestModerationBack } = useBackHandler(
     'admin-moderation',
     activeTab === 'moderation',
@@ -264,6 +301,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       requestChatsTabBack();
     } else if (activeTab === 'moderation') {
       requestModerationBack();
+    } else if (activeTab === 'controls') {
+      requestControlsBack();
+    } else if (activeTab === 'storage') {
+      requestStorageBack();
     } else {
       onOpenChats();
     }
@@ -299,19 +340,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setNotice(null);
 
       try {
-        const [usersSnap, numbersCountSnap, chatsCountSnap, reportsSnap] = await Promise.all([
-          getDocs(query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200))),
-          getCountFromServer(collection(db, 'numbers')),
-          getCountFromServer(collection(db, 'chats')),
-          getDocs(query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(150))),
-        ]);
+        const [usersSnap, usersCountSnap, numbersCountSnap, chatsCountSnap, reportsSnap] =
+          await Promise.all([
+            getDocs(
+              query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(USERS_PAGE_SIZE))
+            ),
+            getCountFromServer(collection(db, 'users')),
+            getCountFromServer(collection(db, 'numbers')),
+            getCountFromServer(collection(db, 'chats')),
+            getDocs(query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(100))),
+          ]);
 
+        lastUserDocRef.current =
+          usersSnap.docs.length > 0 ? usersSnap.docs[usersSnap.docs.length - 1] : null;
+        setHasMoreUsers(usersSnap.size === USERS_PAGE_SIZE);
         setUsers(
           usersSnap.docs.map((d) => {
             const data = d.data() as UserProfile;
             return { ...data, uid: data.uid || d.id };
           })
         );
+        setTotalUsersCount(usersCountSnap.data().count);
         setClaimedNumbersCount(numbersCountSnap.data().count);
         setChatThreadsCount(chatsCountSnap.data().count);
         setReports(
@@ -328,6 +377,97 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setRefreshing(false);
       }
     }, []);
+
+  const handleLoadMoreUsers = useCallback(async () => {
+    if (loadingMoreUsers || !hasMoreUsers || !lastUserDocRef.current) return;
+    setLoadingMoreUsers(true);
+    try {
+      const nextSnap = await getDocs(
+        query(
+          collection(db, 'users'),
+          orderBy('createdAt', 'desc'),
+          startAfter(lastUserDocRef.current),
+          limit(USERS_PAGE_SIZE)
+        )
+      );
+      lastUserDocRef.current =
+        nextSnap.docs.length > 0 ? nextSnap.docs[nextSnap.docs.length - 1] : lastUserDocRef.current;
+      setHasMoreUsers(nextSnap.size === USERS_PAGE_SIZE);
+
+      if (!nextSnap.empty) {
+        const incoming = nextSnap.docs.map((d) => {
+          const data = d.data() as UserProfile;
+          return { ...data, uid: data.uid || d.id };
+        });
+        setUsers((prev) => {
+          const seen = new Set(prev.map((u) => u.uid));
+          const merged = [...prev];
+          for (const item of incoming) {
+            if (!seen.has(item.uid)) {
+              seen.add(item.uid);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+      }
+    } catch (err) {
+      const friendly = handleFirestoreError(err, OperationType.LIST, 'users');
+      setNotice({ text: friendly, tone: 'error' });
+    } finally {
+      setLoadingMoreUsers(false);
+    }
+  }, [hasMoreUsers, loadingMoreUsers]);
+
+  const handleExactNrLookup = useCallback(async () => {
+    const digits = searchTerm.replace(/\D/g, '');
+    if (digits.length !== 10 || lookupBusy) return;
+    setLookupBusy(true);
+    try {
+      const claimSnap = await getDoc(doc(db, 'numbers', digits));
+      if (!claimSnap.exists()) {
+        setNotice({ text: `No account owns NR Virtual ID ${formatNrNumber(digits)}.`, tone: 'error' });
+        return;
+      }
+      const ownerUid = String((claimSnap.data() as { ownerUid?: string }).ownerUid || '');
+      if (!ownerUid) return;
+      const userSnap = await getDoc(doc(db, 'users', ownerUid));
+      if (!userSnap.exists()) {
+        setNotice({ text: 'Owner profile document not found.', tone: 'error' });
+        return;
+      }
+      const found = { ...(userSnap.data() as UserProfile), uid: userSnap.id };
+      setUsers((prev) => (prev.some((u) => u.uid === found.uid) ? prev : [found, ...prev]));
+      setActiveTab('users');
+    } catch (err) {
+      const code = (err as { code?: string })?.code || 'lookup-failed';
+      setNotice({ text: code, tone: 'error' });
+    } finally {
+      setLookupBusy(false);
+    }
+  }, [lookupBusy, searchTerm]);
+
+  useEffect(() => {
+    if (!isStrictAdmin || activeTab !== 'moderation') return;
+    let cancelled = false;
+    setAdminLogsLoading(true);
+    getDocs(query(collection(db, 'adminLogs'), orderBy('deletedAt', 'desc'), limit(25)))
+      .then((snap) => {
+        if (cancelled) return;
+        setAdminLogs(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminLogEntry, 'id'>) }))
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setAdminLogs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setAdminLogsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, isStrictAdmin]);
 
   useEffect(() => {
     if (!isStrictAdmin) return;
@@ -1288,22 +1428,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   return (
     <div className="min-h-screen min-h-dvh w-full max-w-full overflow-x-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       <header className="sticky top-0 z-20 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="max-w-5xl mx-auto px-3.5 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <button
               type="button"
               onClick={handleHeaderBack}
               aria-label={
                 activeTab === 'chats' && selectedAdminChat
                   ? 'Back to All Chat History'
-                  : activeTab === 'moderation' || activeTab === 'chats'
+                  : activeTab === 'moderation' ||
+                    activeTab === 'chats' ||
+                    activeTab === 'controls' ||
+                    activeTab === 'storage'
                   ? 'Back to Users'
                   : 'Back to Chats'
               }
               title={
                 activeTab === 'chats' && selectedAdminChat
                   ? 'Back to All Chat History'
-                  : activeTab === 'moderation' || activeTab === 'chats'
+                  : activeTab === 'moderation' ||
+                    activeTab === 'chats' ||
+                    activeTab === 'controls' ||
+                    activeTab === 'storage'
                   ? 'Back to Users'
                   : 'Back to Chats'
               }
@@ -1316,22 +1462,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               /
             </span>
             <span className="hidden sm:inline text-sm font-medium text-slate-600 dark:text-slate-300 truncate">
-              {activeTab === 'moderation'
-                ? 'Admin Console · Moderation'
+              {activeTab === 'controls'
+                ? 'Admin Console · Controls'
+                : activeTab === 'storage'
+                ? 'Admin Console · Storage Cleaner'
+                : activeTab === 'moderation'
+                ? 'Admin Console · Reports & Logs'
                 : activeTab === 'chats'
                 ? 'Admin Console · All Chat History'
                 : 'Admin Console'}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={onOpenChats}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 sm:px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
             >
               <MessageSquare className="h-3.5 w-3.5" />
-              <span>Open Chats</span>
+              <span className="hidden sm:inline">Open Chats</span>
+              <span className="sm:hidden">Chats</span>
             </button>
             <ThemeToggle theme={theme} onToggle={onToggleTheme} />
             <button
@@ -1347,7 +1498,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-5 sm:px-8 py-8 space-y-8">
+      <main className="flex-1 w-full max-w-5xl mx-auto px-3.5 sm:px-6 py-4 sm:py-6 space-y-4 overflow-x-hidden">
         {!emailVerified && (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
             <div className="flex items-start gap-2.5">
@@ -1435,28 +1586,80 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
-            {isStrictAdmin && (
+            {/* Sticky Top Vertical Navigation + Wrapped Tab Pills */}
+            <nav
+              aria-label="Admin sections"
+              className="sticky top-16 z-10 -mx-3.5 sm:-mx-6 px-3.5 sm:px-6 py-2.5 bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center gap-1.5"
+            >
+              {(
+                [
+                  { id: 'users', label: `Users`, badge: `${users.length}/${Math.max(totalUsersCount, users.length)}`, icon: Users },
+                  ...(isStrictAdmin
+                    ? [{ id: 'controls', label: 'Controls', badge: null, icon: Power }]
+                    : []),
+                  ...(isStrictAdmin
+                    ? [{ id: 'storage', label: 'Storage Cleaner', badge: null, icon: Database }]
+                    : []),
+                  { id: 'moderation', label: 'Reports / Logs', badge: String(openReportsCount), icon: Flag },
+                  ...(isStrictAdmin
+                    ? [{ id: 'chats', label: 'All Chats', badge: null, icon: MessageSquare }]
+                    : []),
+                ] as { id: AdminTab; label: string; badge: string | null; icon: React.FC<{ className?: string }> }[]
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      active
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span>{tab.label}</span>
+                    {tab.badge && (
+                      <span
+                        className={`tabular-nums text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                          active
+                            ? 'bg-white/20 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Always-accessible Feature Kill Switches & Quick Stats on Controls or Users */}
+            {isStrictAdmin && (activeTab === 'controls' || activeTab === 'users') && (
               <section
                 aria-label="Feature Kill Switches"
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs"
+                className="w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs space-y-3"
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
-                  <div className="flex items-start gap-3">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400">
                       <Power className="h-4 w-4" />
                     </div>
-                    <div>
-                      <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                    <div className="min-w-0">
+                      <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white truncate">
                         Feature Kill Switches
                       </h2>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Single-click global controls synced live via <span className="font-mono">appConfig/controls</span>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        Synced via <span className="font-mono">appConfig/controls</span>
                       </p>
                     </div>
                   </div>
                   <div
                     role="status"
-                    className={`inline-flex items-center gap-1.5 self-start sm:self-auto rounded-lg px-2.5 py-1 text-[11px] font-bold tracking-wide uppercase border ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-bold tracking-wide uppercase border shrink-0 ${
                       controlsStatus === 'SYNCED'
                         ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
                         : controlsStatus === 'SAVING...'
@@ -1477,9 +1680,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-4 py-3.5">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5">
+                    <div className="flex items-center gap-2 min-w-0">
                       {controls.callsEnabled ? (
                         <Phone className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                       ) : (
@@ -1499,7 +1702,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       disabled={controlsBusyKey !== null}
                       onClick={() => void handleToggleControl('callsEnabled', !controls.callsEnabled)}
                       aria-pressed={controls.callsEnabled}
-                      className={`inline-flex shrink-0 items-center justify-center min-w-[60px] rounded-lg px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-55 ${
+                      className={`inline-flex shrink-0 items-center justify-center w-14 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors disabled:opacity-55 ${
                         controls.callsEnabled
                           ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                           : 'bg-rose-600 text-white hover:bg-rose-700'
@@ -1513,8 +1716,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-4 py-3.5">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5">
+                    <div className="flex items-center gap-2 min-w-0">
                       {controls.videoCallsEnabled ? (
                         <Video className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                       ) : (
@@ -1540,7 +1743,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         void handleToggleControl('videoCallsEnabled', !controls.videoCallsEnabled)
                       }
                       aria-pressed={controls.videoCallsEnabled}
-                      className={`inline-flex shrink-0 items-center justify-center min-w-[60px] rounded-lg px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-55 ${
+                      className={`inline-flex shrink-0 items-center justify-center w-14 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors disabled:opacity-55 ${
                         controls.videoCallsEnabled
                           ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                           : 'bg-rose-600 text-white hover:bg-rose-700'
@@ -1554,8 +1757,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-4 py-3.5">
-                    <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5">
+                    <div className="flex items-center gap-2 min-w-0">
                       {controls.imagesEnabled ? (
                         <ImageIcon className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                       ) : (
@@ -1575,7 +1778,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       disabled={controlsBusyKey !== null}
                       onClick={() => void handleToggleControl('imagesEnabled', !controls.imagesEnabled)}
                       aria-pressed={controls.imagesEnabled}
-                      className={`inline-flex shrink-0 items-center justify-center min-w-[60px] rounded-lg px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-55 ${
+                      className={`inline-flex shrink-0 items-center justify-center w-14 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors disabled:opacity-55 ${
                         controls.imagesEnabled
                           ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                           : 'bg-rose-600 text-white hover:bg-rose-700'
@@ -1592,338 +1795,309 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </section>
             )}
 
-            {/* 3 KPI Summary Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-                <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
-                  <span className="text-xs font-medium">Total Registered Users</span>
-                  <Users className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                </div>
-                <p className="mt-3 font-display text-3xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
-                  {loading ? '—' : users.length.toLocaleString()}
-                </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {activeCount} active · {bannedCount} banned · {deletedCount} deleted
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-                <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
-                  <span className="text-xs font-medium">Claimed / Locked Virtual IDs</span>
-                  <Hash className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                </div>
-                <p className="mt-3 font-display text-3xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
-                  {loading ? '—' : claimedNumbersCount.toLocaleString()}
-                </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Permanent app-only 10-digit IDs
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-                <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
-                  <span className="text-xs font-medium">Active Chat Threads</span>
-                  <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                </div>
-                <p className="mt-3 font-display text-3xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
-                  {loading ? '—' : chatThreadsCount.toLocaleString()}
-                </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {openReportsCount} open report{openReportsCount === 1 ? '' : 's'} pending
-                </p>
-              </div>
-            </div>
-
-            {/* Section Tabs: Users | Moderation / Reports | All Chat History + Image Kill Switch */}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('users')}
-                  className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
-                    activeTab === 'users'
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                  }`}
-                >
-                  <Users className="h-3.5 w-3.5" />
-                  <span>Users · {users.length}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('moderation')}
-                  className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
-                    activeTab === 'moderation'
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                  }`}
-                >
-                  <Flag className="h-3.5 w-3.5" />
-                  <span>Moderation / Reports · {openReportsCount}</span>
-                </button>
-                {isStrictAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('chats')}
-                    className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
-                      activeTab === 'chats'
-                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                    }`}
-                  >
-                    <MessageSquare className="h-3.5 w-3.5" />
-                    <span>All Chat History</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {activeTab === 'users' ? (
-              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div className="relative flex-1 max-w-md">
-                    <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                    <input
-                      type="search"
-                      value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Search name, email, or 10-Digit NR Virtual ID"
-                      className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                    />
+            {/* Compact KPI Summary Cards on Controls or Users */}
+            {(activeTab === 'controls' || activeTab === 'users') && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+                  <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
+                    <span className="text-xs font-medium">Total Registered Users</span>
+                    <Users className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                   </div>
+                  <p className="mt-2 font-display text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
+                    {loading ? '—' : Math.max(totalUsersCount, users.length).toLocaleString()}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    Loaded: {users.length} · {activeCount} active · {bannedCount} banned · {deletedCount} deleted
+                  </p>
+                </div>
 
-                  <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1 self-start md:self-auto">
-                    {(
-                      [
-                        { id: 'all', label: `All (${users.length})` },
-                        { id: 'active', label: `Active (${activeCount})` },
-                        { id: 'banned_deleted', label: `Banned / Deleted (${bannedOrDeletedCount})` },
-                      ] as { id: StatusFilter; label: string }[]
-                    ).map((chip) => (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+                  <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
+                    <span className="text-xs font-medium">Claimed / Locked Virtual IDs</span>
+                    <Hash className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  </div>
+                  <p className="mt-2 font-display text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
+                    {loading ? '—' : claimedNumbersCount.toLocaleString()}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Permanent app-only 10-digit IDs
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+                  <div className="flex items-center justify-between gap-2 text-slate-500 dark:text-slate-400">
+                    <span className="text-xs font-medium">Active Chat Threads</span>
+                    <Lock className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  </div>
+                  <p className="mt-2 font-display text-2xl font-bold tracking-tight tabular-nums text-slate-900 dark:text-white">
+                    {loading ? '—' : chatThreadsCount.toLocaleString()}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {openReportsCount} open report{openReportsCount === 1 ? '' : 's'} pending
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Storage Cleaner Section (Dedicated Tab) */}
+            {isStrictAdmin && activeTab === 'storage' && (
+              <AdminStorageCleaner
+                users={users}
+                isStrictAdmin={isStrictAdmin}
+                onNotice={setNotice}
+                onCleanComplete={() => void loadAdminData(true)}
+              />
+            )}
+
+            {/* Users Section — Full-width vertical cards + cursor pagination */}
+            {activeTab === 'users' && (
+              <section className="w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col gap-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="relative flex-1 min-w-0">
+                      <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="search"
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && searchTerm.replace(/\D/g, '').length === 10) {
+                            void handleExactNrLookup();
+                          }
+                        }}
+                        placeholder="Search name, email, or 10-Digit NR Virtual ID"
+                        className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                      />
+                    </div>
+                    {searchTerm.replace(/\D/g, '').length === 10 && (
                       <button
-                        key={chip.id}
                         type="button"
-                        onClick={() => setStatusFilter(chip.id)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                          statusFilter === chip.id
-                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                        }`}
+                        disabled={lookupBusy}
+                        onClick={() => void handleExactNrLookup()}
+                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                       >
-                        {chip.label}
+                        <Hash className="h-3.5 w-3.5" />
+                        <span>{lookupBusy ? 'Finding...' : 'Find Exact ID'}</span>
                       </button>
-                    ))}
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: `All (${users.length})` },
+                          { id: 'active', label: `Active (${activeCount})` },
+                          { id: 'banned_deleted', label: `Banned / Deleted (${bannedOrDeletedCount})` },
+                        ] as { id: StatusFilter; label: string }[]
+                      ).map((chip) => (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          onClick={() => setStatusFilter(chip.id)}
+                          className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                            statusFilter === chip.id
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <span className="text-[11px] font-semibold tabular-nums text-slate-500 dark:text-slate-400">
+                      Showing {filteredUsers.length} of {Math.max(totalUsersCount, users.length).toLocaleString()} users
+                    </span>
                   </div>
                 </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                        <th className="px-5 py-3">User</th>
-                        <th className="px-5 py-3">Email</th>
-                        <th className="px-5 py-3">10-Digit NR Virtual ID</th>
-                        <th className="px-5 py-3">Status</th>
-                        <th className="px-5 py-3">Joined</th>
-                        <th className="px-5 py-3 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-sm">
-                      {loading ? (
-                        Array.from({ length: 4 }).map((_, i) => (
-                          <tr key={i}>
-                            <td colSpan={6} className="px-5 py-4">
-                              <div className="h-5 w-full rounded bg-slate-100 dark:bg-slate-800/60 animate-pulse" />
-                            </td>
-                          </tr>
-                        ))
-                      ) : filteredUsers.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={6}
-                            className="px-5 py-12 text-center text-sm text-slate-500 dark:text-slate-400"
-                          >
-                            No users match your current search or filter.
-                          </td>
-                        </tr>
-                      ) : (
-                        filteredUsers.map((user) => {
-                          const isSelf =
-                            user.uid === currentUser.uid || isAdminEmail(user.email);
-                          const isBusy = busyId === user.uid;
-                          const accountStatus = getUserAccountStatus(user);
-                          return (
-                            <tr
-                              key={user.uid}
-                              className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors"
+                <div className="p-3 sm:p-4 flex flex-col gap-2.5">
+                  {loading ? (
+                    Array.from({ length: 4 }).map((_, i) => (
+                      <div
+                        key={i}
+                        className="h-24 w-full rounded-xl bg-slate-100 dark:bg-slate-800/60 animate-pulse"
+                      />
+                    ))
+                  ) : filteredUsers.length === 0 ? (
+                    <p className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                      No loaded users match your current search or filter.
+                    </p>
+                  ) : (
+                    filteredUsers.map((user) => {
+                      const isSelf =
+                        user.uid === currentUser.uid || isAdminEmail(user.email);
+                      const isBusy = busyId === user.uid;
+                      const accountStatus = getUserAccountStatus(user);
+                      return (
+                        <article
+                          key={user.uid}
+                          className="w-full rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 p-3.5 sm:p-4 flex flex-col gap-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div
+                                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${getAvatarTone(
+                                  user.uid
+                                )}`}
+                              >
+                                {getInitials(user.displayName)}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                                  {user.displayName}
+                                </p>
+                                <p className="text-xs text-slate-600 dark:text-slate-400 break-all">
+                                  {user.email}
+                                </p>
+                              </div>
+                            </div>
+
+                            {accountStatus === 'deleted' ? (
+                              <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
+                                <UserX className="h-3 w-3" />
+                                Soft Deleted
+                              </span>
+                            ) : accountStatus === 'banned' ? (
+                              <span className="inline-flex items-center gap-1 rounded-lg bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300 shrink-0">
+                                <Ban className="h-3 w-3" />
+                                Banned
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
+                                <CheckCircle2 className="h-3 w-3" />
+                                Active
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                            <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                              ID: {user.nrNumber ? formatNrNumber(user.nrNumber) : 'Unclaimed'}
+                            </span>
+                            <span className="tabular-nums">
+                              Joined: {formatJoinDate(user.createdAt)}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/60 dark:border-slate-800/60">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => openManageIdModal(user)}
+                              title="Reassign or lock a 10-Digit NR Virtual ID"
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
                             >
-                              <td className="px-5 py-3.5 whitespace-nowrap">
-                                <div className="flex items-center gap-3">
-                                  <div
-                                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold ${getAvatarTone(
-                                      user.uid
-                                    )}`}
-                                  >
-                                    {getInitials(user.displayName)}
-                                  </div>
-                                  <span className="font-medium text-slate-900 dark:text-white">
-                                    {user.displayName}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-5 py-3.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                                {user.email}
-                              </td>
-                              <td className="px-5 py-3.5 font-mono text-xs tabular-nums text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                                {user.nrNumber ? formatNrNumber(user.nrNumber) : 'Unclaimed'}
-                              </td>
-                              <td className="px-5 py-3.5 whitespace-nowrap">
-                                {accountStatus === 'deleted' ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
-                                    <UserX className="h-3.5 w-3.5" />
-                                    Soft Deleted
-                                  </span>
-                                ) : accountStatus === 'banned' ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400">
-                                    <Ban className="h-3.5 w-3.5" />
-                                    Banned
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    Active
-                                  </span>
-                                )}
-                              </td>
-                              <td className="px-5 py-3.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                                {formatJoinDate(user.createdAt)}
-                              </td>
-                              <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                                <div className="inline-flex items-center gap-1.5">
+                              <KeyRound className="h-3 w-3" />
+                              <span>Manage ID</span>
+                            </button>
+
+                            {user.nrNumber && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setConfirmAction({ type: 'release', user })}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                              >
+                                <Unlink className="h-3 w-3" />
+                                <span>Reclaim</span>
+                              </button>
+                            )}
+
+                            {!isSelf ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    handleOpenAudit({
+                                      uid: user.uid,
+                                      name: user.displayName,
+                                      nrNumber: user.nrNumber,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                                >
+                                  <Eye className="h-3 w-3" />
+                                  <span>Audit</span>
+                                </button>
+
+                                {accountStatus === 'active' ? (
                                   <button
                                     type="button"
                                     disabled={isBusy}
-                                    onClick={() => openManageIdModal(user)}
-                                    title="Reassign or lock a 10-Digit NR Virtual ID"
-                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                                    onClick={() => setConfirmAction({ type: 'block', user })}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950 disabled:opacity-50 transition-colors"
                                   >
-                                    <KeyRound className="h-3 w-3" />
-                                    <span>Manage ID</span>
+                                    <ShieldCheck className="h-3 w-3" />
+                                    <span>Ban</span>
                                   </button>
-
-                                  {user.nrNumber && (
+                                ) : (
+                                  accountStatus === 'banned' && (
                                     <button
                                       type="button"
                                       disabled={isBusy}
-                                      onClick={() =>
-                                        setConfirmAction({ type: 'release', user })
-                                      }
-                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                                      onClick={() => setConfirmAction({ type: 'restore', user })}
+                                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
                                     >
-                                      <Unlink className="h-3 w-3" />
-                                      <span>Reclaim</span>
+                                      <RotateCcw className="h-3 w-3" />
+                                      <span>Unban</span>
                                     </button>
-                                  )}
+                                  )
+                                )}
 
-                                  {!isSelf ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() =>
-                                          handleOpenAudit({
-                                            uid: user.uid,
-                                            name: user.displayName,
-                                            nrNumber: user.nrNumber,
-                                          })
-                                        }
-                                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
-                                      >
-                                        <Eye className="h-3 w-3" />
-                                        <span>Audit</span>
-                                      </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setDeleteConfirmText('');
+                                    setClearRelatedOnDelete(true);
+                                    setConfirmAction({ type: 'delete', user });
+                                  }}
+                                  title="Permanently delete profile, Virtual ID, chats, and all messages forever"
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 transition-colors"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                  <span>Delete Permanently</span>
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 px-1.5">
+                                Admin
+                              </span>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
 
-                                      {accountStatus === 'active' ? (
-                                        <>
-                                          <button
-                                            type="button"
-                                            disabled={isBusy}
-                                            onClick={() =>
-                                              setConfirmAction({ type: 'block', user })
-                                            }
-                                            className="inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:hover:bg-rose-950 disabled:opacity-50 transition-colors"
-                                          >
-                                            <ShieldCheck className="h-3 w-3" />
-                                            <span>Ban</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            disabled={isBusy}
-                                            onClick={() => {
-                                              setDeleteConfirmText('');
-                                              setClearRelatedOnDelete(true);
-                                              setConfirmAction({ type: 'delete', user });
-                                            }}
-                                            title="Permanently delete profile, Virtual ID, chats, and all messages forever"
-                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 transition-colors"
-                                          >
-                                            <Trash2 className="h-3 w-3" />
-                                            <span>Delete Permanently</span>
-                                          </button>
-                                        </>
-                                      ) : (
-                                        <>
-                                          {accountStatus === 'banned' && (
-                                            <button
-                                              type="button"
-                                              disabled={isBusy}
-                                              onClick={() =>
-                                                setConfirmAction({ type: 'restore', user })
-                                              }
-                                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
-                                            >
-                                              <RotateCcw className="h-3 w-3" />
-                                              <span>Unban</span>
-                                            </button>
-                                          )}
-                                          <button
-                                            type="button"
-                                            disabled={isBusy}
-                                            onClick={() => {
-                                              setDeleteConfirmText('');
-                                              setClearRelatedOnDelete(true);
-                                              setConfirmAction({ type: 'delete', user });
-                                            }}
-                                            title="Permanently delete profile, Virtual ID, chats, and all messages forever"
-                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 transition-colors"
-                                          >
-                                            <Trash2 className="h-3 w-3" />
-                                            <span>Delete Permanently</span>
-                                          </button>
-                                        </>
-                                      )}
-                                    </>
-                                  ) : (
-                                    <span className="text-xs text-slate-400 px-2">Admin</span>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
+                  {!loading && hasMoreUsers && (
+                    <div className="pt-2 flex justify-center">
+                      <button
+                        type="button"
+                        disabled={loadingMoreUsers}
+                        onClick={() => void handleLoadMoreUsers()}
+                        className="inline-flex items-center gap-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-5 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${loadingMoreUsers ? 'animate-spin' : ''}`} />
+                        <span>{loadingMoreUsers ? 'Loading...' : 'Load More Users'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </section>
-            ) : activeTab === 'moderation' ? (
+            )}
+
+            {/* Reports & Admin Logs Section — Full-width vertical cards */}
+            {activeTab === 'moderation' && (
               <div className="space-y-4">
-                {/* Honest Encryption vs. Flagged-Account Moderation Security Notice */}
-                <div className="rounded-2xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 p-4 sm:p-5 flex items-start gap-3">
+                <div className="rounded-2xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 p-4 flex items-start gap-3">
                   <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                   <div className="space-y-1 text-xs leading-relaxed text-amber-950 dark:text-amber-100">
                     <p className="font-semibold">
-                      Security & Moderation Disclosure (No False E2EE Claim)
+                      Security &amp; Moderation Disclosure (No False E2EE Claim)
                     </p>
                     <p className="text-amber-900/90 dark:text-amber-200/90">
                       Messages are stored as AES-GCM 256-bit ciphertext in Firestore. Chats using
@@ -1936,18 +2110,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </div>
 
-                <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                  <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <section className="w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                  <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col gap-3">
                     <div>
                       <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
                         Admin Moderation / Reports
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Reports contain metadata only; use Inspect Threads to audit flagged
-                        accounts on demand.
+                        Reports contain metadata only; use Inspect Threads to audit flagged accounts on demand.
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                    <div className="flex flex-wrap items-center gap-2">
                       {orphanedReports.length > 0 && (
                         <button
                           type="button"
@@ -1959,16 +2132,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span>Clear Deleted-User Reports ({orphanedReports.length})</span>
                         </button>
                       )}
-                      <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 p-1">
+                      <div className="flex flex-wrap items-center gap-1">
                         {(['all', 'open', 'resolved'] as const).map((f) => (
                           <button
                             key={f}
                             type="button"
                             onClick={() => setReportFilter(f)}
-                            className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize transition-colors ${
+                            className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition-colors ${
                               reportFilter === f
-                                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
                             }`}
                           >
                             {f}
@@ -1978,161 +2151,192 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                          <th className="px-5 py-3">Reported User</th>
-                          <th className="px-5 py-3">Reporter Virtual ID</th>
-                          <th className="px-5 py-3">Reason & Note</th>
-                          <th className="px-5 py-3">Status</th>
-                          <th className="px-5 py-3">Date</th>
-                          <th className="px-5 py-3 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-sm">
-                        {filteredReports.length === 0 ? (
-                          <tr>
-                            <td
-                              colSpan={6}
-                              className="px-5 py-12 text-center text-sm text-slate-500 dark:text-slate-400"
-                            >
-                              No reports in this view.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredReports.map((report) => {
-                            const targetUser = users.find((u) => u.uid === report.reportedUid);
-                            const targetStatus = targetUser
-                              ? getUserAccountStatus(targetUser)
-                              : null;
-                            const isBusy = busyId === report.id || busyId === report.reportedUid;
-                            return (
-                              <tr
-                                key={report.id}
-                                className="hover:bg-slate-50/80 dark:hover:bg-slate-800/30 transition-colors"
+                  <div className="p-3 sm:p-4 flex flex-col gap-2.5">
+                    {filteredReports.length === 0 ? (
+                      <p className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                        No reports in this view.
+                      </p>
+                    ) : (
+                      filteredReports.map((report) => {
+                        const targetUser = users.find((u) => u.uid === report.reportedUid);
+                        const targetStatus = targetUser ? getUserAccountStatus(targetUser) : null;
+                        const isBusy = busyId === report.id || busyId === report.reportedUid;
+                        return (
+                          <article
+                            key={report.id}
+                            className="w-full rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 p-3.5 sm:p-4 flex flex-col gap-2.5"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="font-semibold text-sm text-slate-900 dark:text-white flex flex-wrap items-center gap-1.5">
+                                  <span>{report.reportedName || targetUser?.displayName || 'NR User'}</span>
+                                  {!targetUser && !loading && (
+                                    <span className="text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                                      (Not in loaded page)
+                                    </span>
+                                  )}
+                                </p>
+                                <p className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                                  Reported ID:{' '}
+                                  {report.reportedNrNumber
+                                    ? formatNrNumber(report.reportedNrNumber)
+                                    : 'Reclaimed'}
+                                </p>
+                              </div>
+                              {report.status === 'resolved' ? (
+                                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Resolved
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
+                                  <Flag className="h-3 w-3" />
+                                  Open
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                              <p className="font-semibold">{report.reason}</p>
+                              {report.note && (
+                                <p className="text-slate-500 dark:text-slate-400 break-words">
+                                  {report.note}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                <span className="font-mono">
+                                  Reporter: {formatNrNumber(report.reporterNrNumber)}
+                                </span>
+                                <span>{formatJoinDate(report.createdAt)}</span>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-200/60 dark:border-slate-800/60">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenAudit({
+                                    uid: report.reportedUid,
+                                    name:
+                                      report.reportedName ||
+                                      targetUser?.displayName ||
+                                      'NR User',
+                                    nrNumber: report.reportedNrNumber,
+                                    reason: report.reason,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
-                                <td className="px-5 py-3.5 whitespace-nowrap">
-                                  <p className="font-medium text-slate-900 dark:text-white text-sm flex items-center gap-1.5">
-                                    <span>
-                                      {report.reportedName || targetUser?.displayName || 'NR User'}
-                                    </span>
-                                    {!targetUser && !loading && (
-                                      <span className="text-[10px] font-medium text-rose-600 dark:text-rose-400">
-                                        (Removed ID)
-                                      </span>
-                                    )}
-                                  </p>
-                                  <p className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                                    {report.reportedNrNumber
-                                      ? formatNrNumber(report.reportedNrNumber)
-                                      : 'Reclaimed'}
-                                  </p>
-                                </td>
-                                <td className="px-5 py-3.5 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                                  {formatNrNumber(report.reporterNrNumber)}
-                                </td>
-                                <td className="px-5 py-3.5 max-w-xs">
-                                  <p className="text-xs font-semibold text-slate-900 dark:text-white">
-                                    {report.reason}
-                                  </p>
-                                  {report.note && (
-                                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 break-words">
-                                      {report.note}
-                                    </p>
-                                  )}
-                                </td>
-                                <td className="px-5 py-3.5 whitespace-nowrap">
-                                  {report.status === 'resolved' ? (
-                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                                      <CheckCircle2 className="h-3.5 w-3.5" />
-                                      Resolved
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400">
-                                      <Flag className="h-3.5 w-3.5" />
-                                      Open
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="px-5 py-3.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                                  {formatJoinDate(report.createdAt)}
-                                </td>
-                                <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                                  <div className="inline-flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleOpenAudit({
-                                          uid: report.reportedUid,
-                                          name:
-                                            report.reportedName ||
-                                            targetUser?.displayName ||
-                                            'NR User',
-                                          nrNumber: report.reportedNrNumber,
-                                          reason: report.reason,
-                                        })
-                                      }
-                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                                    >
-                                      <Eye className="h-3 w-3" />
-                                      <span>Inspect Threads</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() =>
-                                        handleResolveReport(
-                                          report,
-                                          report.status === 'resolved' ? 'open' : 'resolved'
-                                        )
-                                      }
-                                      className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-                                    >
-                                      {report.status === 'resolved' ? 'Reopen' : 'Resolve'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => handleDismissReport(report)}
-                                      title="Clear report entry without touching chat messages"
-                                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50"
-                                    >
-                                      <Trash2 className="h-3 w-3" />
-                                      <span>Dismiss</span>
-                                    </button>
-                                    {targetUser && !isAdminEmail(targetUser.email) && (
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() =>
-                                          setConfirmAction({
-                                            type:
-                                              targetStatus === 'active' ? 'block' : 'restore',
-                                            user: targetUser,
-                                          })
-                                        }
-                                        className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
-                                          targetStatus === 'active'
-                                            ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                        }`}
-                                      >
-                                        {targetStatus === 'active' ? 'Ban User' : 'Restore'}
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
+                                <Eye className="h-3 w-3" />
+                                <span>Inspect Threads</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  handleResolveReport(
+                                    report,
+                                    report.status === 'resolved' ? 'open' : 'resolved'
+                                  )
+                                }
+                                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                              >
+                                {report.status === 'resolved' ? 'Reopen' : 'Resolve'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleDismissReport(report)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>Dismiss</span>
+                              </button>
+                              {targetUser && !isAdminEmail(targetUser.email) && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      type: targetStatus === 'active' ? 'block' : 'restore',
+                                      user: targetUser,
+                                    })
+                                  }
+                                  className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                                    targetStatus === 'active'
+                                      ? 'bg-rose-600 text-white hover:bg-rose-700'
+                                      : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                  }`}
+                                >
+                                  {targetStatus === 'active' ? 'Ban User' : 'Restore'}
+                                </button>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })
+                    )}
                   </div>
                 </section>
+
+                {/* Recent Admin Audit Logs (Vertical Cards) */}
+                {isStrictAdmin && (
+                  <section className="w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                    <div className="p-4 border-b border-slate-200 dark:border-slate-800">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Recent Admin Logs (Latest 25)
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Minimal metadata summary for storage cleanups and permanent deletions.
+                      </p>
+                    </div>
+                    <div className="p-3 sm:p-4 flex flex-col gap-2">
+                      {adminLogsLoading ? (
+                        <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          Loading logs...
+                        </p>
+                      ) : adminLogs.length === 0 ? (
+                        <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          No admin logs recorded yet.
+                        </p>
+                      ) : (
+                        adminLogs.map((log) => (
+                          <article
+                            key={log.id}
+                            className="w-full rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/30 p-3 flex flex-col gap-1 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-mono font-bold text-slate-900 dark:text-white">
+                                {log.action || 'ACTION'}
+                                {log.mode ? ` · ${log.mode.toUpperCase()}` : ''}
+                              </span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                {log.deletedAt ? formatJoinDate(log.deletedAt as never) : '—'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                              {typeof log.deletedChatsCount === 'number' && (
+                                <span>Chats: {log.deletedChatsCount}</span>
+                              )}
+                              {typeof log.skippedChatsCount === 'number' && (
+                                <span>Skipped: {log.skippedChatsCount}</span>
+                              )}
+                              {typeof log.deletedMessagesCount === 'number' && (
+                                <span>Messages: {log.deletedMessagesCount}</span>
+                              )}
+                              {typeof log.deletedFilesCount === 'number' && (
+                                <span>Files: {log.deletedFilesCount}</span>
+                              )}
+                              {log.deletedBy && <span className="break-all">By: {log.deletedBy}</span>}
+                            </div>
+                          </article>
+                        ))
+                      )}
+                    </div>
+                  </section>
+                )}
               </div>
-            ) : null}
+            )}
 
             {isStrictAdmin && activeTab === 'chats' && (
               <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden grid grid-cols-1 lg:grid-cols-[360px_1fr] min-h-[520px] max-h-[calc(100dvh-16rem)]">
