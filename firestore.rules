@@ -224,24 +224,31 @@ service cloud.firestore {
         && 'iv' in data && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64;
       let hasTextPayload =
         'text' in data && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000;
+      let hasImagePayload =
+        'type' in data && data.type == 'image'
+        && 'imageData' in data && data.imageData is string
+        && data.imageData.size() >= 24 && data.imageData.size() <= 360000
+        && data.imageData.matches('^data:image/(webp|jpeg|png|gif);base64,.*')
+        && (!('text' in data) || (data.text is string && data.text.size() <= 2000));
       let isDeletedEverywhere =
         'isDeletedForEveryone' in data && data.isDeletedForEveryone == true;
 
       return data.keys().hasAll(['senderId', 'status', 'createdAt'])
         && data.keys().hasOnly([
           'id', 'chatId', 'senderId', 'recipientId', 'receiverId',
-          'ciphertext', 'iv', 'text', 'status', 'createdAt', 'deliveredAt', 'readAt',
+          'ciphertext', 'iv', 'type', 'imageData', 'text', 'status', 'createdAt', 'deliveredAt', 'readAt',
           'clientMsgId', 'deletedFor', 'isDeletedForEveryone', 'deletedAt'
         ])
         && (!('id' in data) || (data.id is string && data.id == messageId && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')))
         && (!('chatId' in data) || (data.chatId is string && data.chatId == chatId && data.chatId.size() <= 260))
+        && (!('type' in data) || (data.type is string && data.type in ['text', 'image']))
         && data.senderId is string
         && data.senderId.size() <= 128
         && data.senderId.matches('^[a-zA-Z0-9_\\-]+$')
         && hasRecipient
         && matchingTargets
         && data.senderId != messageTargetUid(data)
-        && (hasEncryptedPayload || hasTextPayload || isDeletedEverywhere)
+        && (hasEncryptedPayload || hasTextPayload || hasImagePayload || isDeletedEverywhere)
         && data.status is string
         && data.status in ['sent', 'delivered', 'read']
         && data.createdAt is timestamp
@@ -507,7 +514,7 @@ service cloud.firestore {
                 || ('uid' in existing() && request.auth.uid == existing().uid))
               && incoming().isDeletedForEveryone == true
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'isDeletedForEveryone', 'text', 'ciphertext', 'iv', 'deletedAt'
+                'isDeletedForEveryone', 'text', 'ciphertext', 'iv', 'imageData', 'deletedAt'
               ]))
           );
 

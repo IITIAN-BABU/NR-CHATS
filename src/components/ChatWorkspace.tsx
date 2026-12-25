@@ -38,8 +38,10 @@ import {
   CheckSquare,
   ChevronDown,
   Copy,
+  Download,
   Eraser,
   Flag,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   LockOpen,
@@ -64,6 +66,13 @@ import {
   isValidAuthUid,
   resolvePeerUid,
 } from '../lib/crypto';
+import {
+  compressImage,
+  type CompressedImageResult,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_DIMENSION,
+  formatBytes,
+} from '../lib/imageCompression';
 import { auth, db } from '../lib/firebaseConfig';
 import { readCachedThreads, writeCachedThreads } from '../lib/chatCache';
 import { getFriendlyFirestoreError, handleFirestoreError, OperationType } from '../lib/firestoreErrors';
@@ -169,7 +178,7 @@ function canManageMessageDelete(
 }
 
 function buildDeleteForEveryonePayload(
-  msg: Pick<EncryptedMessage, 'ciphertext' | 'iv'>
+  msg: Pick<EncryptedMessage, 'ciphertext' | 'iv' | 'imageData'>
 ): UpdateData<DocumentData> {
   const payload: UpdateData<DocumentData> = {
     text: 'This message was deleted',
@@ -180,11 +189,18 @@ function buildDeleteForEveryonePayload(
     payload.ciphertext = deleteField();
     payload.iv = deleteField();
   }
+  if (msg.imageData !== undefined) {
+    payload.imageData = deleteField();
+  }
   return payload;
 }
 
 function getPreviewForMessage(msg: DecryptedMessageView): string {
   if (msg.isDeletedForEveryone) return 'This message was deleted';
+  if (msg.type === 'image' || Boolean(msg.imageData)) {
+    const caption = (typeof msg.text === 'string' && msg.text.trim()) || (msg.decryptedOk ? msg.plaintext.trim() : '');
+    return caption ? `📷 ${caption}` : '📷 Photo';
+  }
   if (msg.decryptedOk && msg.plaintext) return msg.plaintext;
   if (typeof msg.text === 'string' && msg.text.length > 0) return msg.text;
   return 'Encrypted message';
@@ -206,6 +222,7 @@ interface MessageBubbleProps {
   onDeleteForEveryone: (msg: DecryptedMessageView) => void;
   onRequestPermanentDelete: (msg: DecryptedMessageView) => void;
   onStartMultiSelect: (msgId: string) => void;
+  onOpenImage: (src: string, caption?: string) => void;
 }
 
 const MessageBubble = React.memo<MessageBubbleProps>(
@@ -225,9 +242,21 @@ const MessageBubble = React.memo<MessageBubbleProps>(
     onDeleteForEveryone,
     onRequestPermanentDelete,
     onStartMultiSelect,
+    onOpenImage,
   }) => {
     const isDeletedEverywhere = Boolean(msg.isDeletedForEveryone);
     const isPending = msg.id.startsWith('pending_');
+    const isImageMessage =
+      !isDeletedEverywhere &&
+      (msg.type === 'image' || Boolean(msg.imageData)) &&
+      typeof msg.imageData === 'string' &&
+      msg.imageData.startsWith('data:image/');
+    const imageCaption =
+      isImageMessage && msg.decryptedOk && msg.plaintext.trim().length > 0
+        ? msg.plaintext.trim()
+        : isImageMessage && typeof msg.text === 'string' && msg.text.trim().length > 0
+        ? msg.text.trim()
+        : '';
     return (
       <div
         onClick={multiSelectMode ? () => onToggleSelect(msg.id) : undefined}
@@ -356,6 +385,28 @@ const MessageBubble = React.memo<MessageBubbleProps>(
                 <Ban className="h-3.5 w-3.5 shrink-0" />
                 <span>This message was deleted</span>
               </span>
+            ) : isImageMessage && msg.imageData ? (
+              <div className="space-y-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    if (multiSelectMode) return;
+                    e.stopPropagation();
+                    onOpenImage(msg.imageData as string, imageCaption || undefined);
+                  }}
+                  aria-label={imageCaption ? `View image: ${imageCaption}` : 'View image fullscreen'}
+                  className="block overflow-hidden rounded-lg bg-black/5 dark:bg-white/5 focus:outline-none focus:ring-2 focus:ring-emerald-500/60"
+                >
+                  <img
+                    src={msg.imageData}
+                    alt={imageCaption || 'Shared photo'}
+                    loading="lazy"
+                    decoding="async"
+                    className="block max-h-72 w-full max-w-[260px] object-cover rounded-lg cursor-zoom-in transition-transform hover:scale-[1.01]"
+                  />
+                </button>
+                {imageCaption && <span className="block break-words">{imageCaption}</span>}
+              </div>
             ) : !msg.decryptedOk ? (
               <span className="italic opacity-85 inline-flex items-center gap-1.5">
                 <Lock className="h-3.5 w-3.5 shrink-0" />
@@ -365,7 +416,9 @@ const MessageBubble = React.memo<MessageBubbleProps>(
               <span>{msg.plaintext}</span>
             )}
             <span
-              className={`inline-flex items-center justify-end gap-1 float-right ml-2.5 mt-1.5 -mb-0.5 text-[10.5px] leading-none tabular-nums select-none ${
+              className={`inline-flex items-center justify-end gap-1 ${
+                isImageMessage && !imageCaption ? 'w-full mt-1' : 'float-right ml-2.5 mt-1.5 -mb-0.5'
+              } text-[10.5px] leading-none tabular-nums select-none ${
                 mine ? 'text-slate-600/85 dark:text-slate-300/80' : 'text-slate-500/85 dark:text-slate-400'
               }`}
             >
@@ -680,6 +733,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
   const [messagesSyncNonce, setMessagesSyncNonce] = useState(0);
+  const [pendingImage, setPendingImage] = useState<CompressedImageResult | null>(null);
+  const [imageCompressing, setImageCompressing] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; caption?: string } | null>(null);
   const [permDeleteTarget, setPermDeleteTarget] = useState<
     | { mode: 'single'; msg: DecryptedMessageView }
     | { mode: 'batch' }
@@ -700,6 +756,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const feedRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const msgLongPressTimerRef = useRef<number | null>(null);
@@ -873,6 +930,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   // Register root exit guard ("Press back again to exit") & active chat back handlers
   useRootExitToast(showToast, true);
+  useBackHandler('chat-lightbox', Boolean(lightboxImage), () => setLightboxImage(null));
   useBackHandler('chat-perm-delete', Boolean(permDeleteTarget), () => {
     if (!msgActionBusy) setPermDeleteTarget(null);
   });
@@ -1541,6 +1599,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             if (m.isDeletedForEveryone) {
               plaintext = 'This message was deleted';
               decryptedOk = true;
+            } else if (m.type === 'image' || Boolean(m.imageData)) {
+              plaintext = typeof m.text === 'string' ? m.text : '';
+              decryptedOk = true;
             } else if (m.ciphertext && m.iv) {
               const res = await decryptMessageText(
                 m.ciphertext,
@@ -1656,7 +1717,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 : currentThread?.peerName || 'NR CHATS';
               showBrowserNotification(
                 title,
-                item.view.decryptedOk ? item.view.plaintext : 'New message',
+                item.view.type === 'image' || item.view.imageData
+                  ? item.view.plaintext.trim()
+                    ? `📷 ${item.view.plaintext.trim()}`
+                    : '📷 Photo'
+                  : item.view.decryptedOk
+                  ? item.view.plaintext
+                  : 'New message',
                 activeChatId,
                 undefined,
                 item.msgId
@@ -1677,7 +1744,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         const myDocFingerprints = new Set<string>();
         for (const item of decryptedEntries) {
           if (item.view.senderId === profile.uid && (item.hasPendingWrites || Date.now() - item.orderMs < 15000)) {
-            myDocFingerprints.add(`${item.view.senderId}::${item.view.plaintext.trim()}`);
+            const kind = item.view.type === 'image' || item.view.imageData ? 'img' : 'txt';
+            myDocFingerprints.add(`${item.view.senderId}::${kind}::${item.view.plaintext.trim()}`);
           }
         }
 
@@ -1690,7 +1758,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             continue;
           }
           if (mergedById.has(pendingId)) continue;
-          const fp = `${pendingEntry.view.senderId}::${pendingEntry.view.plaintext.trim()}`;
+          const kind = pendingEntry.view.type === 'image' || pendingEntry.view.imageData ? 'img' : 'txt';
+          const fp = `${pendingEntry.view.senderId}::${kind}::${pendingEntry.view.plaintext.trim()}`;
           if (pendingId.startsWith('pending_') && myDocFingerprints.has(fp)) {
             continue;
           }
@@ -2478,6 +2547,40 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     showToast('Chat lock removed.');
   };
 
+  const handlePickImage = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      if (!file.type || !file.type.startsWith('image/')) {
+        showToast('Please select a valid image file.');
+        return;
+      }
+
+      setImageCompressing(true);
+      setPendingImage(null);
+      try {
+        const compressed = await compressImage(file, DEFAULT_MAX_DIMENSION, DEFAULT_MAX_BYTES);
+        setPendingImage(compressed);
+        if (compressed.exceedsCap) {
+          showToast(
+            `Image is still too large (${formatBytes(compressed.compressedBytes)}). Max allowed is 250 KB.`
+          );
+        }
+      } catch (err) {
+        console.error('[NR CHATS] Image compression failed:', err);
+        showToast('Could not process this image. Please try another photo.');
+      } finally {
+        setImageCompressing(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenImageLightbox = useCallback((src: string, caption?: string) => {
+    setLightboxImage({ src, caption });
+  }, []);
+
   const handleSendMessage = (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!activeThread) return;
@@ -2504,8 +2607,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
 
+    if (imageCompressing) {
+      showToast('Please wait for image compression to finish.');
+      return;
+    }
+    const imageToSend = pendingImage;
+    if (imageToSend?.exceedsCap) {
+      showToast('Image exceeds the 250 KB safe limit. Please pick a smaller photo.');
+      return;
+    }
+
     const text = draftText.trim();
-    if (!text) {
+    if (!text && !imageToSend) {
       inputRef.current?.focus({ preventScroll: true });
       return;
     }
@@ -2540,18 +2653,33 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     // Optimistic pending entry so the bubble shows immediately without blinking/blurring
     const tempId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const localOrderMs = Date.now();
-    const optimisticMsg: DecryptedMessageView = {
-      id: tempId,
-      chatId,
-      senderId: myUid,
-      recipientId: peerUid,
-      receiverId: peerUid,
-      text,
-      status: 'sent',
-      createdAt: null,
-      plaintext: text,
-      decryptedOk: true,
-    };
+    const optimisticMsg: DecryptedMessageView = imageToSend
+      ? {
+          id: tempId,
+          chatId,
+          senderId: myUid,
+          recipientId: peerUid,
+          receiverId: peerUid,
+          type: 'image',
+          imageData: imageToSend.dataUrl,
+          ...(text ? { text } : {}),
+          status: 'sent',
+          createdAt: null,
+          plaintext: text,
+          decryptedOk: true,
+        }
+      : {
+          id: tempId,
+          chatId,
+          senderId: myUid,
+          recipientId: peerUid,
+          receiverId: peerUid,
+          text,
+          status: 'sent',
+          createdAt: null,
+          plaintext: text,
+          decryptedOk: true,
+        };
 
     pendingMessagesRef.current.set(tempId, {
       chatId,
@@ -2563,6 +2691,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     forceNextScrollRef.current = true;
     isNearBottomRef.current = true;
     setDraftText('');
+    if (imageToSend) {
+      setPendingImage(null);
+    }
     if (inputRef.current) {
       inputRef.current.style.height = 'auto';
       inputRef.current.focus({ preventScroll: true });
@@ -2597,15 +2728,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             { merge: true }
           );
 
+          const messagePayload = imageToSend
+            ? {
+                senderId: myUid,
+                receiverId: peerUid,
+                type: 'image' as const,
+                imageData: imageToSend.dataUrl,
+                ...(text ? { text } : {}),
+                status: 'sent' as const,
+                createdAt: serverTimestamp(),
+              }
+            : {
+                senderId: myUid,
+                receiverId: peerUid,
+                text,
+                status: 'sent' as const,
+                createdAt: serverTimestamp(),
+              };
+
           const createdRef = await addDoc(
             collection(db, 'chats', resolvedChatId, 'messages'),
-            {
-              senderId: myUid,
-              receiverId: peerUid,
-              text,
-              status: 'sent',
-              createdAt: serverTimestamp(),
-            }
+            messagePayload
           );
 
           // Reconcile optimistic ID atomically with Firestore's generated doc ID (never duplicate!)
@@ -2623,7 +2766,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
 
           // Secondary metadata/preview/unhide update — isolated so failures never roll back the sent message
-          const trimmedText = text.trim();
+          const trimmedText = imageToSend
+            ? text
+              ? `📷 ${text}`
+              : '📷 Photo'
+            : text.trim();
           const peerNameForDoc =
             targetThread.participantNames?.[peerUid] || targetThread.peerName || 'NR User';
           const peerNumberForDoc =
@@ -2923,6 +3070,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 plaintext: 'This message was deleted',
                 ciphertext: undefined,
                 iv: undefined,
+                imageData: undefined,
                 decryptedOk: true,
               }
             : m
@@ -2937,6 +3085,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   plaintext: 'This message was deleted',
                   ciphertext: undefined,
                   iv: undefined,
+                  imageData: undefined,
                   decryptedOk: true,
                 }
               : m
@@ -3057,6 +3206,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   plaintext: 'This message was deleted',
                   ciphertext: undefined,
                   iv: undefined,
+                  imageData: undefined,
                   decryptedOk: true,
                 }
               : m
@@ -3071,6 +3221,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     plaintext: 'This message was deleted',
                     ciphertext: undefined,
                     iv: undefined,
+                    imageData: undefined,
                     decryptedOk: true,
                   }
                 : m
@@ -4167,6 +4318,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                             onDeleteForEveryone={handleDeleteForEveryone}
                             onRequestPermanentDelete={handleRequestPermanentDelete}
                             onStartMultiSelect={handleStartMultiSelect}
+                            onOpenImage={handleOpenImageLightbox}
                           />
                         );
                       })}
@@ -4248,50 +4400,165 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               ) : (
                 <form
                   onSubmit={handleSendMessage}
-                  className="sticky bottom-0 z-10 shrink-0 w-full px-2.5 sm:px-4 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-[#f0f2f5] dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 flex items-end gap-2"
+                  className="sticky bottom-0 z-10 shrink-0 w-full px-2.5 sm:px-4 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-[#f0f2f5] dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 space-y-2"
                 >
-                  <textarea
-                    ref={inputRef}
-                    rows={1}
-                    maxLength={2000}
-                    enterKeyHint="send"
-                    value={draftText}
-                    onChange={(e) => {
-                      setDraftText(e.target.value);
-                      const el = e.currentTarget;
-                      el.style.height = 'auto';
-                      el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        handleSendMessage();
+                  {(imageCompressing || pendingImage) && (
+                    <div className="flex items-center gap-3 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 shadow-2xs">
+                      {imageCompressing ? (
+                        <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 py-1">
+                          <span className="h-4 w-4 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
+                          <span>Compressing...</span>
+                        </div>
+                      ) : pendingImage ? (
+                        <>
+                          <img
+                            src={pendingImage.dataUrl}
+                            alt="Selected image preview"
+                            className="h-14 w-14 shrink-0 rounded-lg object-cover border border-slate-200 dark:border-slate-700"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                              Photo ready to send
+                            </p>
+                            <p className="text-[11px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {formatBytes(pendingImage.originalBytes)} →{' '}
+                              {formatBytes(pendingImage.compressedBytes)}
+                            </p>
+                            {pendingImage.exceedsCap && (
+                              <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                                Exceeds 250 KB safe limit — choose a smaller image.
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPendingImage(null)}
+                            aria-label="Remove selected image"
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200 hover:bg-rose-100 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-300 transition-colors"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+                  )}
+
+                  <div className="flex items-end gap-2">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handlePickImage}
+                      className="hidden"
+                      aria-hidden="true"
+                    />
+                    <button
+                      type="button"
+                      disabled={imageCompressing}
+                      onClick={() => fileInputRef.current?.click()}
+                      aria-label="Attach photo"
+                      title="Send photo"
+                      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/50 dark:hover:text-emerald-400 disabled:opacity-45 transition-colors shadow-2xs"
+                    >
+                      <ImageIcon className="h-4 w-4" />
+                    </button>
+                    <textarea
+                      ref={inputRef}
+                      rows={1}
+                      maxLength={2000}
+                      enterKeyHint="send"
+                      value={draftText}
+                      onChange={(e) => {
+                        setDraftText(e.target.value);
+                        const el = e.currentTarget;
+                        el.style.height = 'auto';
+                        el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          handleSendMessage();
+                        }
+                      }}
+                      onFocus={() => {
+                        window.setTimeout(() => {
+                          scrollToLatestMessage('auto');
+                        }, 120);
+                      }}
+                      placeholder={pendingImage ? 'Add a caption...' : 'Type a message'}
+                      className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-3xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 shadow-2xs"
+                    />
+                    <button
+                      type="submit"
+                      onMouseDown={(e) => e.preventDefault()}
+                      disabled={
+                        imageCompressing ||
+                        (!draftText.trim() && (!pendingImage || pendingImage.exceedsCap))
                       }
-                    }}
-                    onFocus={() => {
-                      window.setTimeout(() => {
-                        scrollToLatestMessage('auto');
-                      }, 120);
-                    }}
-                    placeholder="Type a message"
-                    className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-3xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 shadow-2xs"
-                  />
-                  <button
-                    type="submit"
-                    onMouseDown={(e) => e.preventDefault()}
-                    disabled={!draftText.trim()}
-                    aria-label="Send message"
-                    data-sending={sendingCount > 0 ? 'true' : undefined}
-                    className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed transition-all shadow-xs"
-                  >
-                    <Send className="h-4 w-4" />
-                  </button>
+                      aria-label="Send message"
+                      data-sending={sendingCount > 0 ? 'true' : undefined}
+                      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed transition-all shadow-xs"
+                    >
+                      <Send className="h-4 w-4" />
+                    </button>
+                  </div>
                 </form>
               )}
             </>
           )}
         </section>
       </div>
+
+      {/* Fullscreen Image Lightbox */}
+      {lightboxImage && (
+        <div
+          className="fixed inset-0 z-[60] flex flex-col bg-black/92 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Image viewer"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div
+            className="flex items-center justify-end gap-2 px-4 py-3 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <a
+              href={lightboxImage.src}
+              download={`nr-chat-${Date.now()}.${
+                lightboxImage.src.startsWith('data:image/webp') ? 'webp' : 'jpg'
+              }`}
+              aria-label="Download image"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
+            >
+              <Download className="h-5 w-5" />
+            </a>
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Close image viewer"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 transition-colors"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 flex flex-col items-center justify-center px-4 pb-6 gap-3">
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.caption || 'Shared photo'}
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-[82dvh] max-w-[94vw] object-contain rounded-lg shadow-2xl"
+            />
+            {lightboxImage.caption && (
+              <p
+                onClick={(e) => e.stopPropagation()}
+                className="max-w-lg text-center text-sm text-white/90 bg-black/50 rounded-xl px-4 py-2 break-words"
+              >
+                {lightboxImage.caption}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Top slide-in incoming message notification banner */}
       <TopNotificationBanner

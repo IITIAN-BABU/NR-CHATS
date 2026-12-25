@@ -72,6 +72,8 @@ export interface EncryptedMessage {
   receiverId?: string;
   ciphertext?: string;
   iv?: string;
+  type?: 'text' | 'image';
+  imageData?: string;
   text?: string;
   status: MessageStatus;
   createdAt: Timestamp | null;
