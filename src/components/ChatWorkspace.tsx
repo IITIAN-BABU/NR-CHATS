@@ -4,8 +4,10 @@ import {
   arrayRemove,
   arrayUnion,
   collection,
+  deleteDoc,
   deleteField,
   doc,
+  type DocumentReference,
   getDoc,
   limit,
   onSnapshot,
@@ -24,7 +26,10 @@ import {
   BellOff,
   Check,
   CheckCheck,
+  CheckSquare,
+  ChevronDown,
   Copy,
+  Eraser,
   Flag,
   KeyRound,
   Lock,
@@ -36,7 +41,10 @@ import {
   Send,
   Settings,
   Shield,
+  Square,
+  Trash2,
   Video,
+  X,
 } from 'lucide-react';
 import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import { useIncomingMessageNotifier } from '../hooks/useIncomingMessageNotifier';
@@ -69,6 +77,7 @@ import {
   readLocalNotificationEnabled,
   requestBrowserNotificationPermission,
   setNotificationSoundEnabled,
+  showBrowserNotification,
   unlockAudioContext,
   writeLocalMutedChats,
   writeLocalNotificationEnabled,
@@ -122,86 +131,241 @@ interface ChatWorkspaceProps {
   onSignOut: () => void;
 }
 
+function dedupeMessagesList(items: DecryptedMessageView[]): DecryptedMessageView[] {
+  const seenIds = new Set<string>();
+  const seenClientIds = new Set<string>();
+  const result: DecryptedMessageView[] = [];
+  for (const item of items) {
+    if (seenIds.has(item.id)) continue;
+    if (item.clientMsgId && seenClientIds.has(item.clientMsgId)) continue;
+    seenIds.add(item.id);
+    if (item.clientMsgId) seenClientIds.add(item.clientMsgId);
+    result.push(item);
+  }
+  return result;
+}
+
 interface MessageBubbleProps {
   msg: DecryptedMessageView;
   mine: boolean;
   showTail?: boolean;
+  isAdmin: boolean;
+  multiSelectMode: boolean;
+  selected: boolean;
+  menuOpen: boolean;
+  onToggleSelect: (msgId: string) => void;
+  onToggleMenu: (msgId: string | null) => void;
+  onLongPressStart: (msgId: string) => void;
+  onLongPressCancel: () => void;
+  onDeleteForMe: (msg: DecryptedMessageView) => void;
+  onDeleteForEveryone: (msg: DecryptedMessageView) => void;
+  onRequestPermanentDelete: (msg: DecryptedMessageView) => void;
+  onStartMultiSelect: (msgId: string) => void;
 }
 
-const MessageBubble = React.memo<MessageBubbleProps>(({ msg, mine, showTail = true }) => (
-  <div className={`flex ${mine ? 'justify-end' : 'justify-start'} ${showTail ? 'mt-2' : 'mt-0.5'}`}>
-    <div
-      className={`relative min-w-0 max-w-[84%] sm:max-w-[68%] px-3 py-1.5 shadow-[0_1px_1px_rgba(15,23,42,0.08)] ${
-        mine
-          ? `bg-[#d9fdd3] dark:bg-[#005c4b] text-slate-900 dark:text-slate-100 rounded-xl ${
-              showTail ? 'rounded-tr-none' : ''
-            }`
-          : `bg-white dark:bg-[#202c33] text-slate-900 dark:text-slate-100 rounded-xl border border-slate-200/40 dark:border-slate-700/30 ${
-              showTail ? 'rounded-tl-none' : ''
-            }`
-      }`}
-    >
-      {showTail &&
-        (mine ? (
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 8 13"
-            className="pointer-events-none absolute -right-[7px] top-0 h-[13px] w-[8px] text-[#d9fdd3] dark:text-[#005c4b]"
-            fill="currentColor"
+const MessageBubble = React.memo<MessageBubbleProps>(
+  ({
+    msg,
+    mine,
+    showTail = true,
+    isAdmin,
+    multiSelectMode,
+    selected,
+    menuOpen,
+    onToggleSelect,
+    onToggleMenu,
+    onLongPressStart,
+    onLongPressCancel,
+    onDeleteForMe,
+    onDeleteForEveryone,
+    onRequestPermanentDelete,
+    onStartMultiSelect,
+  }) => {
+    const isDeletedEverywhere = Boolean(msg.isDeletedForEveryone);
+    const isPending = msg.id.startsWith('pending_');
+    return (
+      <div
+        onClick={multiSelectMode ? () => onToggleSelect(msg.id) : undefined}
+        onTouchStart={!multiSelectMode ? () => onLongPressStart(msg.id) : undefined}
+        onTouchEnd={!multiSelectMode ? onLongPressCancel : undefined}
+        onTouchMove={!multiSelectMode ? onLongPressCancel : undefined}
+        className={`group relative flex items-center gap-2 ${
+          mine ? 'justify-end' : 'justify-start'
+        } ${showTail ? 'mt-2' : 'mt-0.5'} ${
+          multiSelectMode ? 'cursor-pointer select-none rounded-lg px-1 py-0.5 hover:bg-black/5 dark:hover:bg-white/5' : ''
+        } ${selected ? 'bg-emerald-500/12 dark:bg-emerald-400/15' : ''}`}
+      >
+        {multiSelectMode && !mine && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelect(msg.id);
+            }}
+            aria-label={selected ? 'Deselect message' : 'Select message'}
+            className="shrink-0 text-emerald-600 dark:text-emerald-400"
           >
-            <path d="M5.188 1H0v11.193l6.467-8.625C7.526 2.156 6.958 1 5.188 1z" />
-          </svg>
-        ) : (
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 8 13"
-            className="pointer-events-none absolute -left-[7px] top-0 h-[13px] w-[8px] text-white dark:text-[#202c33]"
-            fill="currentColor"
-          >
-            <path d="M1.533 3.568L8 12.193V1H2.812C1.042 1 .474 2.156 1.533 3.568z" />
-          </svg>
-        ))}
-
-      <div className="text-[14.5px] leading-[1.4] whitespace-pre-wrap break-words">
-        {!msg.decryptedOk ? (
-          <span className="italic opacity-85 inline-flex items-center gap-1.5">
-            <Lock className="h-3.5 w-3.5 shrink-0" />
-            <span>{msg.plaintext}</span>
-          </span>
-        ) : (
-          <span>{msg.plaintext}</span>
+            {selected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 text-slate-400" />}
+          </button>
         )}
-        <span
-          className={`inline-flex items-center justify-end gap-1 float-right ml-2.5 mt-1.5 -mb-0.5 text-[10.5px] leading-none tabular-nums select-none ${
-            mine ? 'text-slate-600/85 dark:text-slate-300/80' : 'text-slate-500/85 dark:text-slate-400'
+
+        <div
+          className={`relative min-w-0 max-w-[84%] sm:max-w-[68%] px-3 py-1.5 shadow-[0_1px_1px_rgba(15,23,42,0.08)] ${
+            mine
+              ? `bg-[#d9fdd3] dark:bg-[#005c4b] text-slate-900 dark:text-slate-100 rounded-xl ${
+                  showTail ? 'rounded-tr-none' : ''
+                }`
+              : `bg-white dark:bg-[#202c33] text-slate-900 dark:text-slate-100 rounded-xl border border-slate-200/40 dark:border-slate-700/30 ${
+                  showTail ? 'rounded-tl-none' : ''
+                }`
           }`}
         >
-          <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
-          {mine &&
-            (msg.status === 'read' ? (
-              <span title="Read" className="inline-flex">
-                <CheckCheck className="h-3.5 w-3.5 text-[#53bdeb]" aria-label="Read" />
+          {showTail &&
+            (mine ? (
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 8 13"
+                className="pointer-events-none absolute -right-[7px] top-0 h-[13px] w-[8px] text-[#d9fdd3] dark:text-[#005c4b]"
+                fill="currentColor"
+              >
+                <path d="M5.188 1H0v11.193l6.467-8.625C7.526 2.156 6.958 1 5.188 1z" />
+              </svg>
+            ) : (
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 8 13"
+                className="pointer-events-none absolute -left-[7px] top-0 h-[13px] w-[8px] text-white dark:text-[#202c33]"
+                fill="currentColor"
+              >
+                <path d="M1.533 3.568L8 12.193V1H2.812C1.042 1 .474 2.156 1.533 3.568z" />
+              </svg>
+            ))}
+
+          {!multiSelectMode && !isPending && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleMenu(menuOpen ? null : msg.id);
+              }}
+              aria-label="Message options"
+              className={`absolute top-1 ${
+                mine ? 'left-1' : 'right-1'
+              } z-10 inline-flex h-5 w-5 items-center justify-center rounded-full bg-black/5 dark:bg-white/10 text-slate-600 dark:text-slate-200 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity ${
+                menuOpen ? 'opacity-100' : ''
+              }`}
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {menuOpen && !multiSelectMode && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute top-7 z-30 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-xs font-medium ${
+                mine ? 'right-0' : 'left-0'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => onStartMultiSelect(msg.id)}
+                className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <CheckSquare className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Select Messages</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeleteForMe(msg)}
+                className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Eraser className="h-3.5 w-3.5 text-slate-500" />
+                <span>Delete for Me</span>
+              </button>
+              {mine && !isDeletedEverywhere && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteForEveryone(msg)}
+                  className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                >
+                  <Ban className="h-3.5 w-3.5" />
+                  <span>Delete for Everyone</span>
+                </button>
+              )}
+              {(mine || isAdmin) && (
+                <button
+                  type="button"
+                  onClick={() => onRequestPermanentDelete(msg)}
+                  className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Permanent Delete</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="text-[14.5px] leading-[1.4] whitespace-pre-wrap break-words pr-1">
+            {isDeletedEverywhere ? (
+              <span className="italic text-slate-500 dark:text-slate-300/80 inline-flex items-center gap-1.5 text-[13.5px]">
+                <Ban className="h-3.5 w-3.5 shrink-0" />
+                <span>This message was deleted</span>
               </span>
-            ) : msg.status === 'delivered' ? (
-              <span title="Delivered" className="inline-flex">
-                <CheckCheck
-                  className="h-3.5 w-3.5 text-slate-500/90 dark:text-slate-300/75"
-                  aria-label="Delivered"
-                />
+            ) : !msg.decryptedOk ? (
+              <span className="italic opacity-85 inline-flex items-center gap-1.5">
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                <span>{msg.plaintext}</span>
               </span>
             ) : (
-              <span title="Sent" className="inline-flex">
-                <Check
-                  className="h-3.5 w-3.5 text-slate-500/80 dark:text-slate-300/70"
-                  aria-label="Sent"
-                />
-              </span>
-            ))}
-        </span>
+              <span>{msg.plaintext}</span>
+            )}
+            <span
+              className={`inline-flex items-center justify-end gap-1 float-right ml-2.5 mt-1.5 -mb-0.5 text-[10.5px] leading-none tabular-nums select-none ${
+                mine ? 'text-slate-600/85 dark:text-slate-300/80' : 'text-slate-500/85 dark:text-slate-400'
+              }`}
+            >
+              <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
+              {mine && !isDeletedEverywhere &&
+                (msg.status === 'read' ? (
+                  <span title="Read" className="inline-flex">
+                    <CheckCheck className="h-3.5 w-3.5 text-[#53bdeb]" aria-label="Read" />
+                  </span>
+                ) : msg.status === 'delivered' ? (
+                  <span title="Delivered" className="inline-flex">
+                    <CheckCheck
+                      className="h-3.5 w-3.5 text-slate-500/90 dark:text-slate-300/75"
+                      aria-label="Delivered"
+                    />
+                  </span>
+                ) : (
+                  <span title="Sent" className="inline-flex">
+                    <Check
+                      className="h-3.5 w-3.5 text-slate-500/80 dark:text-slate-300/70"
+                      aria-label="Sent"
+                    />
+                  </span>
+                ))}
+            </span>
+          </div>
+        </div>
+
+        {multiSelectMode && mine && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSelect(msg.id);
+            }}
+            aria-label={selected ? 'Deselect message' : 'Select message'}
+            className="shrink-0 text-emerald-600 dark:text-emerald-400"
+          >
+            {selected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4 text-slate-400" />}
+          </button>
+        )}
       </div>
-    </div>
-  </div>
-));
+    );
+  }
+);
 MessageBubble.displayName = 'MessageBubble';
 
 interface ChatListRowProps {
@@ -440,6 +604,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [showReport, setShowReport] = useState(false);
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
   const [rowMenuChatId, setRowMenuChatId] = useState<string | null>(null);
+  const [msgMenuId, setMsgMenuId] = useState<string | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
+  const [msgActionBusy, setMsgActionBusy] = useState(false);
+  const [permDeleteTarget, setPermDeleteTarget] = useState<
+    { mode: 'single'; msg: DecryptedMessageView } | { mode: 'batch' } | { mode: 'clear-chat' } | null
+  >(null);
   const [cryptoRevision, setCryptoRevision] = useState(0);
 
   // Per-chat lock session state
@@ -456,6 +627,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const msgLongPressTimerRef = useRef<number | null>(null);
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
   const prevChatIdForScrollRef = useRef<string | null>(null);
   const prevMsgCountRef = useRef<number>(0);
@@ -467,6 +639,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const pendingMessagesRef = useRef<
     Map<string, { chatId: string; view: DecryptedMessageView; localOrderMs: number }>
   >(new Map());
+  const tempToRealIdRef = useRef<Map<string, string>>(new Map());
+  const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
   const activeThreadRef = useRef<DecryptedChatThread | null>(null);
   const peerProfileCacheRef = useRef<
     Map<string, { displayName: string; nrNumber: string; checkedAt: number }>
@@ -505,6 +679,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     const local = readLocalMutedChats(profile.uid);
     return profile.mutedChats ? { ...local, ...profile.mutedChats } : local;
   });
+  const mutedChatsRefForMsg = useRef<Record<string, boolean>>(mutedChats);
+  const notificationEnabledRefForMsg = useRef<boolean>(notificationEnabled);
+  mutedChatsRefForMsg.current = mutedChats;
+  notificationEnabledRefForMsg.current = notificationEnabled;
 
   // Sync from remote profile snapshot when fields are explicitly present
   useEffect(() => {
@@ -613,14 +791,29 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }, 2200);
   }, []);
 
-  // Register root exit guard ("Press back again to exit") & active chat back handler
+  const exitMultiSelect = useCallback(() => {
+    setMultiSelectMode(false);
+    setSelectedMsgIds(new Set());
+  }, []);
+
+  // Register root exit guard ("Press back again to exit") & active chat back handlers
   useRootExitToast(showToast, true);
+  useBackHandler('chat-perm-delete', Boolean(permDeleteTarget), () => setPermDeleteTarget(null));
+  useBackHandler('chat-multiselect', multiSelectMode, exitMultiSelect);
   const { requestBack: requestChatBack } = useBackHandler(
     'active-chat',
     Boolean(activeChatId),
     () => setActiveChatId(null),
     activeChatId
   );
+
+  // Reset per-thread message menus and selection whenever switching conversations
+  useEffect(() => {
+    setMsgMenuId(null);
+    setMultiSelectMode(false);
+    setSelectedMsgIds(new Set());
+    setPermDeleteTarget(null);
+  }, [activeChatId]);
 
   // Isolated WebRTC voice/video calling scoped to 10-digit NR Virtual IDs
   const webrtcCall = useWebRTCCall({
@@ -637,6 +830,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         setShowHeaderMenu(false);
       }
       setRowMenuChatId(null);
+      setMsgMenuId(null);
     };
     document.addEventListener('click', onDocClick);
     return () => document.removeEventListener('click', onDocClick);
@@ -1208,15 +1402,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
 
     let cancelled = false;
+    let isInitialSnapshot = true;
     setMessagesLoading(true);
     // Subscribe to the full thread ordered by createdAt asc with zero sender/status filters
     const q = query(collection(db, 'chats', activeChatId, 'messages'), orderBy('createdAt', 'asc'));
 
     // Show any already-pending optimistic messages immediately for this thread
-    const initialPending = Array.from(pendingMessagesRef.current.values())
-      .filter((entry) => entry.chatId === activeChatId)
-      .sort((a, b) => a.localOrderMs - b.localOrderMs)
-      .map((entry) => entry.view);
+    const initialPending = dedupeMessagesList(
+      Array.from(pendingMessagesRef.current.values())
+        .filter((entry) => entry.chatId === activeChatId)
+        .sort((a, b) => a.localOrderMs - b.localOrderMs)
+        .map((entry) => entry.view)
+    );
     if (initialPending.length > 0) {
       setMessages(initialPending);
     }
@@ -1240,6 +1437,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           { view: DecryptedMessageView; orderMs: number }
         >();
 
+        const addedDocIds = new Set<string>();
+        if (!isInitialSnapshot) {
+          snapshot.docChanges().forEach((change) => {
+            if (change.type === 'added') {
+              addedDocIds.add(change.doc.id);
+            }
+          });
+        }
+
         const decryptedEntries = await Promise.all(
           snapshot.docs.map(async (docSnap, idx) => {
             const m = docSnap.data() as EncryptedMessage;
@@ -1255,7 +1461,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             let plaintext = '';
             let decryptedOk = false;
 
-            if (m.ciphertext && m.iv) {
+            if (m.isDeletedForEveryone) {
+              plaintext = 'This message was deleted';
+              decryptedOk = true;
+            } else if (m.ciphertext && m.iv) {
               const res = await decryptMessageText(
                 m.ciphertext,
                 m.iv,
@@ -1284,7 +1493,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             }
 
             // Preserve optimistic plaintext while a write is still pending or if key lookup is racing
-            if ((!decryptedOk || !plaintext) && pendingEntry?.view.plaintext) {
+            if (!m.isDeletedForEveryone && (!decryptedOk || !plaintext) && pendingEntry?.view.plaintext) {
               plaintext = pendingEntry.view.plaintext;
               decryptedOk = true;
             }
@@ -1302,6 +1511,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             return {
               msgId,
               orderMs: safeOrderMs,
+              hasPendingWrites: docSnap.metadata.hasPendingWrites,
               view: {
                 ...m,
                 id: msgId,
@@ -1309,7 +1519,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 recipientId: msgRecipient || m.recipientId,
                 receiverId: m.receiverId || msgRecipient || undefined,
                 status: m.status || 'sent',
-                plaintext: decryptedOk ? plaintext : plaintext || 'Unable to decrypt message',
+                plaintext: m.isDeletedForEveryone
+                  ? 'This message was deleted'
+                  : decryptedOk
+                  ? plaintext
+                  : plaintext || 'Unable to decrypt message',
                 decryptedOk,
               } satisfies DecryptedMessageView,
             };
@@ -1318,6 +1532,65 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
         if (cancelled) return;
 
+        // Track seed messages on initial load so history never triggers notifications/sounds
+        if (isInitialSnapshot) {
+          for (const item of decryptedEntries) {
+            notifiedMsgIdsRef.current.add(item.msgId);
+          }
+          while (notifiedMsgIdsRef.current.size > 250) {
+            const oldest = notifiedMsgIdsRef.current.values().next().value;
+            if (!oldest) break;
+            notifiedMsgIdsRef.current.delete(oldest);
+          }
+          isInitialSnapshot = false;
+        } else {
+          // Deduplicated notification + sound for genuinely new peer messages in this active chat
+          const isMuted = Boolean(mutedChatsRefForMsg.current[activeChatId]);
+          const isAppHidden =
+            typeof document !== 'undefined' &&
+            (document.hidden || document.visibilityState !== 'visible');
+          for (const item of decryptedEntries) {
+            if (!addedDocIds.has(item.msgId)) continue;
+            if (notifiedMsgIdsRef.current.has(item.msgId)) continue;
+            if (item.view.senderId === profile.uid) continue;
+            if (item.view.deletedFor?.includes(profile.uid)) continue;
+            if (item.view.isDeletedForEveryone) continue;
+
+            notifiedMsgIdsRef.current.add(item.msgId);
+            while (notifiedMsgIdsRef.current.size > 250) {
+              const oldest = notifiedMsgIdsRef.current.values().next().value;
+              if (!oldest) break;
+              notifiedMsgIdsRef.current.delete(oldest);
+            }
+
+            if (!isMuted && isNotificationSoundEnabled()) {
+              playIncomingMessageSound();
+              try {
+                navigator.vibrate?.(80);
+              } catch {
+                // Ignore vibration errors
+              }
+            }
+
+            if (
+              !isMuted &&
+              isAppHidden &&
+              getNotificationPermission() === 'granted' &&
+              notificationEnabledRefForMsg.current
+            ) {
+              const peerNr = (currentThread?.peerNumber || '').replace(/\D/g, '');
+              const title = isValidTenDigitNumber(peerNr)
+                ? formatNrNumber(peerNr)
+                : currentThread?.peerName || 'NR CHATS';
+              showBrowserNotification(
+                title,
+                item.view.decryptedOk ? item.view.plaintext : 'New message',
+                activeChatId
+              );
+            }
+          }
+        }
+
         for (const item of decryptedEntries) {
           mergedById.set(item.msgId, {
             view: item.view,
@@ -1325,34 +1598,52 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           });
         }
 
-        // Keep any still-in-flight optimistic messages not yet echoed by the snapshot
-        for (const [pendingId, pendingEntry] of pendingMessagesRef.current.entries()) {
-          if (pendingEntry.chatId !== activeChatId) continue;
-          if (!mergedById.has(pendingId)) {
-            mergedById.set(pendingId, {
-              view: pendingEntry.view,
-              orderMs: pendingEntry.localOrderMs,
-            });
+        // Build fast lookup of own pending-write texts so an in-flight addDoc snapshot
+        // never renders side-by-side with its optimistic tempId duplicate!
+        const myDocFingerprints = new Set<string>();
+        for (const item of decryptedEntries) {
+          if (item.view.senderId === profile.uid && (item.hasPendingWrites || Date.now() - item.orderMs < 15000)) {
+            myDocFingerprints.add(`${item.view.senderId}::${item.view.plaintext.trim()}`);
           }
         }
 
+        // Keep only truly in-flight optimistic messages not yet present in snapshot
+        for (const [pendingId, pendingEntry] of pendingMessagesRef.current.entries()) {
+          if (pendingEntry.chatId !== activeChatId) continue;
+          const mappedRealId = tempToRealIdRef.current.get(pendingId);
+          if (mappedRealId && mergedById.has(mappedRealId)) {
+            pendingMessagesRef.current.delete(pendingId);
+            continue;
+          }
+          if (mergedById.has(pendingId)) continue;
+          const fp = `${pendingEntry.view.senderId}::${pendingEntry.view.plaintext.trim()}`;
+          if (pendingId.startsWith('pending_') && myDocFingerprints.has(fp)) {
+            continue;
+          }
+          mergedById.set(pendingId, {
+            view: pendingEntry.view,
+            orderMs: pendingEntry.localOrderMs,
+          });
+        }
+
         const merged = Array.from(mergedById.values());
-        // Respect clearedAt[currentUser.uid] when filtering saved history (keep pending/new messages)
+        // Respect clearedAt[currentUser.uid] and deletedFor[uid] when filtering saved history
         const clearedAtMs = clearedAtByChatRef.current.get(activeChatId) ?? 0;
-        const visibleMerged =
-          clearedAtMs > 0
-            ? merged.filter((entry) => {
-                const serverMs =
-                  typeof entry.view.createdAt?.toMillis === 'function'
-                    ? entry.view.createdAt.toMillis()
-                    : null;
-                return serverMs === null || serverMs >= clearedAtMs;
-              })
-            : merged;
+        const visibleMerged = merged.filter((entry) => {
+          if (entry.view.deletedFor?.includes(profile.uid)) return false;
+          if (clearedAtMs > 0) {
+            const serverMs =
+              typeof entry.view.createdAt?.toMillis === 'function'
+                ? entry.view.createdAt.toMillis()
+                : null;
+            return serverMs === null || serverMs >= clearedAtMs;
+          }
+          return true;
+        });
         // Sort safely on the client using createdAt?.toMillis?.() ?? Date.now()
         visibleMerged.sort((a, b) => a.orderMs - b.orderMs);
 
-        setMessages(visibleMerged.map((entry) => entry.view));
+        setMessages(dedupeMessagesList(visibleMerged.map((entry) => entry.view)));
         setMessagesLoading(false);
       },
       (error) => {
@@ -2224,15 +2515,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             }
           );
 
-          // Reconcile optimistic ID with Firestore's generated doc ID
+          // Reconcile optimistic ID atomically with Firestore's generated doc ID (never duplicate!)
+          tempToRealIdRef.current.set(tempId, createdRef.id);
           const oldPending = pendingMessagesRef.current.get(tempId);
           if (oldPending) {
             pendingMessagesRef.current.delete(tempId);
             const swapped: DecryptedMessageView = { ...oldPending.view, id: createdRef.id };
-            pendingMessagesRef.current.set(createdRef.id, { ...oldPending, view: swapped });
-            setMessages((prev) =>
-              prev.map((m) => (m.id === tempId ? swapped : m))
-            );
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === createdRef.id)) {
+                return prev.filter((m) => m.id !== tempId);
+              }
+              return prev.map((m) => (m.id === tempId ? swapped : m));
+            });
           }
 
           // Secondary metadata/preview/unhide update — isolated so failures never roll back the sent message
@@ -2336,11 +2630,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const messageGroups = useMemo(() => {
     const groups: { label: string; items: DecryptedMessageView[] }[] = [];
-    for (const msg of messages) {
-      if (activeClearedAtMs > 0) {
-        const msgMs = typeof msg.createdAt?.toMillis === 'function' ? msg.createdAt.toMillis() : null;
-        if (msgMs !== null && msgMs < activeClearedAtMs) continue;
-      }
+    const uniqueVisible = dedupeMessagesList(
+      messages.filter((msg) => {
+        if (msg.deletedFor?.includes(profile.uid)) return false;
+        if (activeClearedAtMs > 0) {
+          const msgMs = typeof msg.createdAt?.toMillis === 'function' ? msg.createdAt.toMillis() : null;
+          if (msgMs !== null && msgMs < activeClearedAtMs) return false;
+        }
+        return true;
+      })
+    );
+    for (const msg of uniqueVisible) {
       const label = formatDayDivider(msg.createdAt);
       const last = groups[groups.length - 1];
       if (!last || last.label !== label) {
@@ -2350,7 +2650,280 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       }
     }
     return groups;
-  }, [messages, activeClearedAtMs]);
+  }, [messages, activeClearedAtMs, profile.uid]);
+
+  const allVisibleMessageIds = useMemo(
+    () =>
+      messageGroups
+        .flatMap((g) => g.items)
+        .filter((m) => !m.id.startsWith('pending_'))
+        .map((m) => m.id),
+    [messageGroups]
+  );
+
+  const handleToggleSelectMsg = useCallback((msgId: string) => {
+    setSelectedMsgIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+  }, []);
+
+  const handleStartMultiSelect = useCallback((msgId: string) => {
+    setMsgMenuId(null);
+    setMultiSelectMode(true);
+    setSelectedMsgIds(new Set([msgId]));
+  }, []);
+
+  const handleMsgLongPressStart = useCallback((msgId: string) => {
+    if (msgLongPressTimerRef.current !== null) {
+      window.clearTimeout(msgLongPressTimerRef.current);
+    }
+    msgLongPressTimerRef.current = window.setTimeout(() => {
+      msgLongPressTimerRef.current = null;
+      setMultiSelectMode(true);
+      setSelectedMsgIds(new Set([msgId]));
+    }, 500);
+  }, []);
+
+  const handleMsgLongPressCancel = useCallback(() => {
+    if (msgLongPressTimerRef.current !== null) {
+      window.clearTimeout(msgLongPressTimerRef.current);
+      msgLongPressTimerRef.current = null;
+    }
+  }, []);
+
+  const handleSelectAllMessages = useCallback(() => {
+    if (selectedMsgIds.size === allVisibleMessageIds.length && allVisibleMessageIds.length > 0) {
+      setSelectedMsgIds(new Set());
+    } else {
+      setSelectedMsgIds(new Set(allVisibleMessageIds));
+    }
+  }, [selectedMsgIds.size, allVisibleMessageIds]);
+
+  const handleDeleteForMe = useCallback(
+    async (msg: DecryptedMessageView) => {
+      if (!activeChatId) return;
+      setMsgMenuId(null);
+      try {
+        await updateDoc(doc(db, 'chats', activeChatId, 'messages', msg.id), {
+          deletedFor: arrayUnion(profile.uid),
+        });
+        setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+        showToast('Deleted for you.');
+      } catch (err) {
+        showToast(getFriendlyFirestoreError(err, 'Could not delete message.'));
+      }
+    },
+    [activeChatId, profile.uid, showToast]
+  );
+
+  const handleDeleteForEveryone = useCallback(
+    async (msg: DecryptedMessageView) => {
+      if (!activeChatId || msg.senderId !== profile.uid) return;
+      setMsgMenuId(null);
+      try {
+        await updateDoc(doc(db, 'chats', activeChatId, 'messages', msg.id), {
+          isDeletedForEveryone: true,
+          text: 'This message was deleted',
+          ciphertext: deleteField(),
+          iv: deleteField(),
+          deletedAt: serverTimestamp(),
+        });
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msg.id
+              ? {
+                  ...m,
+                  isDeletedForEveryone: true,
+                  text: 'This message was deleted',
+                  plaintext: 'This message was deleted',
+                  ciphertext: undefined,
+                  iv: undefined,
+                  decryptedOk: true,
+                }
+              : m
+          )
+        );
+        showToast('Deleted for everyone.');
+      } catch (err) {
+        showToast(getFriendlyFirestoreError(err, 'Could not delete for everyone.'));
+      }
+    },
+    [activeChatId, profile.uid, showToast]
+  );
+
+  const handleRequestPermanentDelete = useCallback((msg: DecryptedMessageView) => {
+    setMsgMenuId(null);
+    setPermDeleteTarget({ mode: 'single', msg });
+  }, []);
+
+  const commitChunkedOps = useCallback(
+    async (
+      ops: { ref: DocumentReference; type: 'delete' | 'deletedFor' | 'everyone' }[],
+      maxBatchSize = 450
+    ) => {
+      for (let i = 0; i < ops.length; i += maxBatchSize) {
+        const chunk = ops.slice(i, i + maxBatchSize);
+        const batch = writeBatch(db);
+        for (const op of chunk) {
+          if (op.type === 'delete') {
+            batch.delete(op.ref);
+          } else if (op.type === 'deletedFor') {
+            batch.update(op.ref, { deletedFor: arrayUnion(profile.uid) });
+          } else {
+            batch.update(op.ref, {
+              isDeletedForEveryone: true,
+              text: 'This message was deleted',
+              ciphertext: deleteField(),
+              iv: deleteField(),
+              deletedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+      }
+    },
+    [profile.uid]
+  );
+
+  const handleBatchAction = useCallback(
+    async (mode: 'me' | 'everyone' | 'permanent') => {
+      if (!activeChatId || selectedMsgIds.size === 0) return;
+      if (mode === 'permanent') {
+        setPermDeleteTarget({ mode: 'batch' });
+        return;
+      }
+
+      const targets = messages.filter((m) => selectedMsgIds.has(m.id) && !m.id.startsWith('pending_'));
+      const eligible =
+        mode === 'everyone'
+          ? targets.filter((m) => m.senderId === profile.uid && !m.isDeletedForEveryone)
+          : targets;
+      if (eligible.length === 0) {
+        showToast(mode === 'everyone' ? 'Select your own messages to delete for everyone.' : 'No messages selected.');
+        return;
+      }
+
+      setMsgActionBusy(true);
+      try {
+        await commitChunkedOps(
+          eligible.map((m) => ({
+            ref: doc(db, 'chats', activeChatId, 'messages', m.id),
+            type: mode === 'me' ? 'deletedFor' : 'everyone',
+          })),
+          450
+        );
+        if (mode === 'me') {
+          const removedSet = new Set(eligible.map((m) => m.id));
+          setMessages((prev) => prev.filter((m) => !removedSet.has(m.id)));
+          showToast(`Deleted ${eligible.length} message${eligible.length === 1 ? '' : 's'} for you.`);
+        } else {
+          const changedSet = new Set(eligible.map((m) => m.id));
+          setMessages((prev) =>
+            prev.map((m) =>
+              changedSet.has(m.id)
+                ? {
+                    ...m,
+                    isDeletedForEveryone: true,
+                    text: 'This message was deleted',
+                    plaintext: 'This message was deleted',
+                    decryptedOk: true,
+                  }
+                : m
+            )
+          );
+          showToast(`Deleted ${eligible.length} message${eligible.length === 1 ? '' : 's'} for everyone.`);
+        }
+        exitMultiSelect();
+      } catch (err) {
+        showToast(getFriendlyFirestoreError(err, 'Could not complete batch delete.'));
+      } finally {
+        setMsgActionBusy(false);
+      }
+    },
+    [activeChatId, selectedMsgIds, messages, profile.uid, commitChunkedOps, exitMultiSelect, showToast]
+  );
+
+  const handleConfirmPermOrClear = useCallback(async () => {
+    if (!activeChatId || !permDeleteTarget) return;
+    const action = permDeleteTarget;
+    setPermDeleteTarget(null);
+    setMsgActionBusy(true);
+
+    try {
+      if (action.mode === 'single') {
+        await deleteDoc(doc(db, 'chats', activeChatId, 'messages', action.msg.id));
+        setMessages((prev) => prev.filter((m) => m.id !== action.msg.id));
+        showToast('Message permanently deleted.');
+      } else if (action.mode === 'batch') {
+        const eligible = messages.filter(
+          (m) =>
+            selectedMsgIds.has(m.id) &&
+            !m.id.startsWith('pending_') &&
+            (m.senderId === profile.uid || isAdmin)
+        );
+        if (eligible.length === 0) {
+          showToast('No deletable messages selected.');
+          return;
+        }
+        await commitChunkedOps(
+          eligible.map((m) => ({
+            ref: doc(db, 'chats', activeChatId, 'messages', m.id),
+            type: 'delete',
+          })),
+          450
+        );
+        const removedSet = new Set(eligible.map((m) => m.id));
+        setMessages((prev) => prev.filter((m) => !removedSet.has(m.id)));
+        exitMultiSelect();
+        showToast(`Permanently deleted ${eligible.length} message${eligible.length === 1 ? '' : 's'}.`);
+      } else {
+        // Clear Chat: add current uid to deletedFor on all visible messages (max 450 ops/batch)
+        // and clear cached preview locally so the PWA stays fast with zero lag.
+        const toClear = messages.filter(
+          (m) => !m.id.startsWith('pending_') && !m.deletedFor?.includes(profile.uid)
+        );
+        if (toClear.length > 0) {
+          await commitChunkedOps(
+            toClear.map((m) => ({
+              ref: doc(db, 'chats', activeChatId, 'messages', m.id),
+              type: 'deletedFor',
+            })),
+            450
+          );
+        }
+        clearedAtByChatRef.current.set(activeChatId, Date.now());
+        setMessages([]);
+        setThreads((prev) => {
+          const updated = prev.map((t) =>
+            t.chatId === activeChatId
+              ? { ...t, lastMessage: '', lastMessagePreview: 'Chat cleared', unreadCount: 0 }
+              : t
+          );
+          writeCachedThreads(profile.uid, updated);
+          return updated;
+        });
+        exitMultiSelect();
+        showToast('Chat cleared.');
+      }
+    } catch (err) {
+      showToast(getFriendlyFirestoreError(err, 'Could not complete delete action.'));
+    } finally {
+      setMsgActionBusy(false);
+    }
+  }, [
+    activeChatId,
+    permDeleteTarget,
+    messages,
+    selectedMsgIds,
+    profile.uid,
+    isAdmin,
+    commitChunkedOps,
+    exitMultiSelect,
+    showToast,
+  ]);
 
   const isForcedMobile = viewportMode === 'mobile';
   const isForcedDesktop = viewportMode === 'desktop';
@@ -3019,6 +3592,31 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         type="button"
                         onClick={() => {
                           setShowHeaderMenu(false);
+                          setMultiSelectMode(true);
+                          setSelectedMsgIds(new Set());
+                        }}
+                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <CheckSquare className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                        <span>Select Messages</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          setPermDeleteTarget({ mode: 'clear-chat' });
+                        }}
+                        className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                      >
+                        <Eraser className="h-4 w-4" />
+                        <span>Clear Chat</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
                           setShowReport(true);
                         }}
                         className="w-full px-4 py-2.5 flex items-center gap-2.5 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
@@ -3031,6 +3629,64 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </div>
                 </div>
               </header>
+
+              {/* Sticky Multi-Select Action Bar */}
+              {multiSelectMode && (
+                <div className="sticky top-[61px] z-10 shrink-0 px-3 sm:px-4 py-2 bg-emerald-50 dark:bg-emerald-950/90 border-b border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={exitMultiSelect}
+                      aria-label="Exit selection mode"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-slate-600 hover:bg-black/5 dark:text-slate-300 dark:hover:bg-white/10"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                    <span className="font-semibold text-slate-900 dark:text-white tabular-nums">
+                      {selectedMsgIds.size} selected
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSelectAllMessages}
+                      className="rounded-md px-2 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
+                    >
+                      {selectedMsgIds.size === allVisibleMessageIds.length &&
+                      allVisibleMessageIds.length > 0
+                        ? 'Deselect All'
+                        : 'Select All'}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={selectedMsgIds.size === 0 || msgActionBusy}
+                      onClick={() => handleBatchAction('me')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-45"
+                    >
+                      <Eraser className="h-3 w-3" />
+                      <span>For Me</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedMsgIds.size === 0 || msgActionBusy}
+                      onClick={() => handleBatchAction('everyone')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-45"
+                    >
+                      <Ban className="h-3 w-3" />
+                      <span>For Everyone</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedMsgIds.size === 0 || msgActionBusy}
+                      onClick={() => handleBatchAction('permanent')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-45"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>Permanent</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Messages Feed — ONLY this area scrolls */}
               <div
@@ -3068,6 +3724,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                             msg={msg}
                             mine={msg.senderId === profile.uid}
                             showTail={prevSender !== msg.senderId}
+                            isAdmin={isAdmin}
+                            multiSelectMode={multiSelectMode}
+                            selected={selectedMsgIds.has(msg.id)}
+                            menuOpen={msgMenuId === msg.id}
+                            onToggleSelect={handleToggleSelectMsg}
+                            onToggleMenu={setMsgMenuId}
+                            onLongPressStart={handleMsgLongPressStart}
+                            onLongPressCancel={handleMsgLongPressCancel}
+                            onDeleteForMe={handleDeleteForMe}
+                            onDeleteForEveryone={handleDeleteForEveryone}
+                            onRequestPermanentDelete={handleRequestPermanentDelete}
+                            onStartMultiSelect={handleStartMultiSelect}
                           />
                         );
                       })}
@@ -3200,6 +3868,51 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         onOpen={handleOpenChatById}
         onDismiss={dismissIncomingBanner}
       />
+
+      {/* Permanent Delete / Clear Chat Confirmation Modal */}
+      {permDeleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-xs rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl">
+            <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+              {permDeleteTarget.mode === 'clear-chat'
+                ? 'Clear this chat?'
+                : permDeleteTarget.mode === 'batch'
+                ? 'Permanently delete selected?'
+                : 'Permanently delete message?'}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              {permDeleteTarget.mode === 'clear-chat'
+                ? 'Messages in this conversation will be hidden for your account and cleared from local cache. The other user keeps their copy.'
+                : 'Selected message(s) you own (or all selected as Admin) will be permanently removed from Firestore. This cannot be undone.'}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPermDeleteTarget(null)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={msgActionBusy}
+                onClick={handleConfirmPermOrClear}
+                className={`rounded-lg px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+                  permDeleteTarget.mode === 'clear-chat'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {permDeleteTarget.mode === 'clear-chat' ? 'Clear Chat' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Transient toast */}
       {toast && (

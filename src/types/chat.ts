@@ -75,6 +75,10 @@ export interface EncryptedMessage {
   createdAt: Timestamp | null;
   deliveredAt?: Timestamp | null;
   readAt?: Timestamp | null;
+  clientMsgId?: string;
+  deletedFor?: string[];
+  isDeletedForEveryone?: boolean;
+  deletedAt?: Timestamp | null;
 }
 
 export interface AbuseReport {

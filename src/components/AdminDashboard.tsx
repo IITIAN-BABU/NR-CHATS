@@ -411,6 +411,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         void Promise.all(
           raw.map(async (m) => {
+            if (m.isDeletedForEveryone) {
+              return {
+                ...m,
+                plaintext: 'This message was deleted',
+                decryptedOk: true,
+              } satisfies AuditMessageView;
+            }
             if ((!m.ciphertext || !m.iv) && typeof m.text === 'string') {
               return {
                 ...m,
@@ -1046,6 +1053,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const raw = snap.docs.map((d) => d.data() as EncryptedMessage);
       const decoded = await Promise.all(
         raw.map(async (m) => {
+          if (m.isDeletedForEveryone) {
+            return {
+              ...m,
+              plaintext: 'This message was deleted',
+              decryptedOk: true,
+            } satisfies AuditMessageView;
+          }
           if ((!m.ciphertext || !m.iv) && typeof m.text === 'string') {
             return {
               ...m,

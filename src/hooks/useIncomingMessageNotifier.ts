@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { formatNrNumber, isValidTenDigitNumber } from '../lib/formatters';
 import {
   getNotificationPermission,
   isNotificationSoundEnabled,
@@ -55,6 +56,7 @@ export function useIncomingMessageNotifier({
   const initializedRef = useRef(false);
   const lastUidRef = useRef<string>(currentUid);
   const lastSeenTsRef = useRef<Map<string, number>>(new Map());
+  const notifiedEventKeysRef = useRef<Set<string>>(new Set());
   const dismissTimerRef = useRef<number | null>(null);
   const activeChatIdRef = useRef<string | null>(activeChatId);
   const notificationEnabledRef = useRef<boolean>(notificationEnabled);
@@ -92,6 +94,7 @@ export function useIncomingMessageNotifier({
       lastUidRef.current = currentUid;
       initializedRef.current = false;
       lastSeenTsRef.current = new Map();
+      notifiedEventKeysRef.current = new Set();
       dismissBanner();
     }
   }, [currentUid, dismissBanner]);
@@ -176,6 +179,16 @@ export function useIncomingMessageNotifier({
           isFromOtherUser &&
           (isDifferentThread || isAppHidden)
         ) {
+          const eventKey = `${thread.chatId}:${currentTs}:${senderUid}`;
+          if (notifiedEventKeysRef.current.has(eventKey)) {
+            continue;
+          }
+          notifiedEventKeysRef.current.add(eventKey);
+          if (notifiedEventKeysRef.current.size > 250) {
+            const firstKey = notifiedEventKeysRef.current.values().next().value;
+            if (firstKey) notifiedEventKeysRef.current.delete(firstKey);
+          }
+
           const preview = thread.isLocked
             ? 'New locked message'
             : thread.lastMessage
@@ -183,6 +196,11 @@ export function useIncomingMessageNotifier({
             : thread.lastMessageOk
             ? thread.lastMessagePreview
             : 'New message';
+
+          const cleanNr = (thread.peerNumber || '').replace(/\D/g, '');
+          const notifTitle = isValidTenDigitNumber(cleanNr)
+            ? formatNrNumber(cleanNr)
+            : thread.peerName;
 
           const alert: IncomingBannerAlert = {
             chatId: thread.chatId,
@@ -198,10 +216,13 @@ export function useIncomingMessageNotifier({
             latestAlert = alert;
           }
 
-          // Native system / top-bar notification when permission is granted
-          if (getNotificationPermission() === 'granted') {
+          // Native system / OS / PWA notification when permission is granted and (hidden or other chat)
+          if (
+            getNotificationPermission() === 'granted' &&
+            (isAppHidden || isDifferentThread)
+          ) {
             try {
-              showBrowserNotification(thread.peerName, preview, thread.chatId, () => {
+              showBrowserNotification(notifTitle, preview, thread.chatId, () => {
                 onOpenChatRef.current(thread.chatId);
               });
             } catch {

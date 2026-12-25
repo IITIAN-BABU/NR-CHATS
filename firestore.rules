@@ -223,11 +223,14 @@ service cloud.firestore {
         && 'iv' in data && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64;
       let hasTextPayload =
         'text' in data && data.text is string && data.text.size() >= 1 && data.text.size() <= 2000;
+      let isDeletedEverywhere =
+        'isDeletedForEveryone' in data && data.isDeletedForEveryone == true;
 
       return data.keys().hasAll(['senderId', 'status', 'createdAt'])
         && data.keys().hasOnly([
           'id', 'chatId', 'senderId', 'recipientId', 'receiverId',
-          'ciphertext', 'iv', 'text', 'status', 'createdAt', 'deliveredAt', 'readAt'
+          'ciphertext', 'iv', 'text', 'status', 'createdAt', 'deliveredAt', 'readAt',
+          'clientMsgId', 'deletedFor', 'isDeletedForEveryone', 'deletedAt'
         ])
         && (!('id' in data) || (data.id is string && data.id == messageId && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')))
         && (!('chatId' in data) || (data.chatId is string && data.chatId == chatId && data.chatId.size() <= 260))
@@ -237,12 +240,16 @@ service cloud.firestore {
         && hasRecipient
         && matchingTargets
         && data.senderId != messageTargetUid(data)
-        && (hasEncryptedPayload || hasTextPayload)
+        && (hasEncryptedPayload || hasTextPayload || isDeletedEverywhere)
         && data.status is string
         && data.status in ['sent', 'delivered', 'read']
         && data.createdAt is timestamp
         && (!('deliveredAt' in data) || data.deliveredAt is timestamp)
-        && (!('readAt' in data) || data.readAt is timestamp);
+        && (!('readAt' in data) || data.readAt is timestamp)
+        && (!('clientMsgId' in data) || (data.clientMsgId is string && data.clientMsgId.size() <= 128))
+        && (!('deletedFor' in data) || (data.deletedFor is list && data.deletedFor.size() <= 5))
+        && (!('isDeletedForEveryone' in data) || data.isDeletedForEveryone is bool)
+        && (!('deletedAt' in data) || data.deletedAt == null || data.deletedAt is timestamp);
     }
 
     function isValidReport(data, reportId) {
@@ -463,28 +470,45 @@ service cloud.firestore {
           && !('readAt' in incoming())
           && incoming().createdAt == request.time;
 
-        // Only recipient can mark delivered/read (never alter ciphertext or senderId)
+        // Recipient marks delivered/read; participant may add self to deletedFor; sender may delete for everyone
         allow update: if isValidId(chatId)
           && isValidId(messageId)
           && isActiveUser()
           && isChatParticipant(chatId)
-          && isValidEncryptedMessage(incoming(), chatId, messageId)
-          && request.auth.uid == existing().recipientId
-          && incoming().id == existing().id
-          && incoming().chatId == existing().chatId
           && incoming().senderId == existing().senderId
-          && incoming().recipientId == existing().recipientId
-          && incoming().ciphertext == existing().ciphertext
-          && incoming().iv == existing().iv
           && incoming().createdAt == existing().createdAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'readAt'])
-          && existing().status != 'read'
           && (
-            (existing().status == 'sent' && incoming().status in ['delivered', 'read'])
-            || (existing().status == 'delivered' && incoming().status == 'read')
+            // Action 1: Recipient marks delivered/read (never alter ciphertext or senderId)
+            (isValidEncryptedMessage(incoming(), chatId, messageId)
+              && request.auth.uid == messageTargetUid(existing())
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'readAt'])
+              && existing().status != 'read'
+              && (
+                (existing().status == 'sent' && incoming().status in ['delivered', 'read'])
+                || (existing().status == 'delivered' && incoming().status == 'read')
+              ))
+            // Action 2: Delete for Me (participant can only add own UID to deletedFor)
+            || (incoming().diff(existing()).affectedKeys().hasOnly(['deletedFor'])
+              && incoming().deletedFor is list
+              && incoming().deletedFor.size() <= 5
+              && request.auth.uid in incoming().deletedFor
+              && (!('deletedFor' in existing()) || incoming().deletedFor.hasAll(existing().deletedFor)))
+            // Action 3: Delete for Everyone (sender only)
+            || (request.auth.uid == existing().senderId
+              && incoming().isDeletedForEveryone == true
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'isDeletedForEveryone', 'text', 'ciphertext', 'iv', 'deletedAt'
+              ]))
           );
 
-        allow delete: if isValidId(chatId) && isValidId(messageId) && isAdmin();
+        allow delete: if isValidId(chatId)
+          && isValidId(messageId)
+          && (
+            isAdmin()
+            || (isActiveUser()
+              && isChatParticipant(chatId)
+              && request.auth.uid == existing().senderId)
+          );
       }
     }
 
