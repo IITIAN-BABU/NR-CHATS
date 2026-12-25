@@ -1,17 +1,22 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import {
+  BellRing,
   Mic,
   MicOff,
   Phone,
   PhoneOff,
   Video,
   VideoOff,
+  Volume1,
   Volume2,
-  VolumeX,
 } from 'lucide-react';
 import { formatNrNumber, getAvatarTone, getInitials } from '../lib/formatters';
 import type { CallDocument } from '../lib/webrtcSignaling';
 import type { ActiveCallSession, CallPhase } from '../hooks/useWebRTCCall';
+
+type SinkableMediaElement = HTMLMediaElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
 
 interface CallOverlayProps {
   phase: CallPhase;
@@ -22,6 +27,7 @@ interface CallOverlayProps {
   isMuted: boolean;
   isCameraOff: boolean;
   isSpeakerOn: boolean;
+  ringBlocked?: boolean;
   callDurationSec: number;
   connectionState: RTCPeerConnectionState;
   onAccept: () => void;
@@ -30,6 +36,8 @@ interface CallOverlayProps {
   onToggleMute: () => void;
   onToggleCamera: () => void;
   onToggleSpeaker: () => void;
+  onUnmuteRing?: () => void;
+  onNotice?: (message: string) => void;
 }
 
 function formatCallDuration(totalSec: number): string {
@@ -47,6 +55,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   isMuted,
   isCameraOff,
   isSpeakerOn,
+  ringBlocked = false,
   callDurationSec,
   connectionState,
   onAccept,
@@ -55,36 +64,135 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   onToggleMute,
   onToggleCamera,
   onToggleSpeaker,
+  onUnmuteRing,
+  onNotice,
 }) => {
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const speakerFallbackNotifiedRef = useRef(false);
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
+
+  // Reset one-time audio-routing fallback notice when call ends or changes
+  useEffect(() => {
+    speakerFallbackNotifiedRef.current = false;
+  }, [activeCall?.callId]);
+
+  const notifySpeakerFallbackOnce = useCallback((message: string) => {
+    if (speakerFallbackNotifiedRef.current) return;
+    speakerFallbackNotifiedRef.current = true;
+    onNoticeRef.current?.(message);
+  }, []);
+
+  const applyAudioOutputRouting = useCallback(
+    async (el: HTMLMediaElement | null, speakerOn: boolean, userTriggered: boolean) => {
+      if (!el) return;
+      // Never mute the remote peer when toggling Speaker / Hands-Free mode
+      el.muted = false;
+      try {
+        el.volume = speakerOn ? 1.0 : 0.72;
+      } catch {
+        // Ignore volume assignment errors on platforms with hardware-only volume (e.g. iOS)
+      }
+
+      const sinkable = el as SinkableMediaElement;
+      if (typeof sinkable.setSinkId !== 'function') {
+        if (userTriggered) {
+          notifySpeakerFallbackOnce(
+            'Speaker switching is controlled by your browser/device audio output.'
+          );
+        }
+        return;
+      }
+
+      try {
+        if (
+          typeof navigator === 'undefined' ||
+          !navigator.mediaDevices ||
+          typeof navigator.mediaDevices.enumerateDevices !== 'function'
+        ) {
+          if (userTriggered) {
+            notifySpeakerFallbackOnce(
+              'Audio output device switching is unavailable on this browser.'
+            );
+          }
+          return;
+        }
+
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const outputs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+        if (outputs.length <= 1) {
+          if (userTriggered) {
+            notifySpeakerFallbackOnce(
+              'Only one audio output device detected; use device controls to switch speaker.'
+            );
+          }
+          return;
+        }
+
+        const speakerDevice =
+          outputs.find((d) => /speaker/i.test(d.label)) ||
+          outputs.find((d) => d.deviceId === 'default') ||
+          outputs[0];
+
+        const earpieceDevice =
+          outputs.find((d) => /earpiece|communications|headset|handset/i.test(d.label)) ||
+          outputs.find((d) => d.deviceId !== speakerDevice.deviceId);
+
+        const targetId = speakerOn
+          ? speakerDevice.deviceId
+          : earpieceDevice?.deviceId || speakerDevice.deviceId;
+
+        if (targetId) {
+          await sinkable.setSinkId(targetId);
+        }
+      } catch {
+        if (userTriggered) {
+          notifySpeakerFallbackOnce(
+            'Browser blocked audio output switching; adjust speaker from your device menu.'
+          );
+        }
+      }
+    },
+    [notifySpeakerFallbackOnce]
+  );
+
+  const handleSpeakerToggle = useCallback(() => {
+    const nextSpeakerOn = !isSpeakerOn;
+    onToggleSpeaker();
+    const targetEl =
+      activeCall?.type === 'video' ? remoteVideoRef.current : remoteAudioRef.current;
+    void applyAudioOutputRouting(targetEl, nextSpeakerOn, true);
+  }, [activeCall?.type, applyAudioOutputRouting, isSpeakerOn, onToggleSpeaker]);
 
   useEffect(() => {
     const el = remoteAudioRef.current;
     if (!el) return;
     el.srcObject = remoteStream || null;
-    el.muted = !isSpeakerOn;
+    el.muted = false;
+    void applyAudioOutputRouting(el, isSpeakerOn, false);
     if (remoteStream) {
       el.play().catch(() => {});
     }
     return () => {
       el.srcObject = null;
     };
-  }, [remoteStream, isSpeakerOn]);
+  }, [remoteStream, isSpeakerOn, applyAudioOutputRouting]);
 
   useEffect(() => {
     const el = remoteVideoRef.current;
     if (!el) return;
     el.srcObject = remoteStream || null;
-    el.muted = !isSpeakerOn;
+    el.muted = false;
+    void applyAudioOutputRouting(el, isSpeakerOn, false);
     if (remoteStream) {
       el.play().catch(() => {});
     }
     return () => {
       el.srcObject = null;
     };
-  }, [remoteStream, isSpeakerOn, activeCall?.type]);
+  }, [remoteStream, isSpeakerOn, activeCall?.type, applyAudioOutputRouting]);
 
   useEffect(() => {
     const el = localVideoRef.current;
@@ -135,7 +243,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </div>
           </div>
 
-          <div className="mt-4 flex items-center justify-end gap-2.5">
+          {ringBlocked && onUnmuteRing && (
+            <button
+              type="button"
+              onClick={onUnmuteRing}
+              className="mt-3 w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 transition-colors"
+            >
+              <BellRing className="h-3.5 w-3.5" />
+              <span>Tap to Unmute Ring</span>
+            </button>
+          )}
+
+          <div className="mt-3.5 flex items-center justify-end gap-2.5">
             <button
               type="button"
               onClick={onDecline}
@@ -255,14 +374,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           </button>
           <button
             type="button"
-            onClick={onToggleSpeaker}
-            aria-label={isSpeakerOn ? 'Mute speaker' : 'Unmute speaker'}
-            title={isSpeakerOn ? 'Speaker on' : 'Speaker muted'}
+            onClick={handleSpeakerToggle}
+            aria-label={isSpeakerOn ? 'Switch off speaker / hands-free' : 'Turn on speaker / hands-free'}
+            title={isSpeakerOn ? 'Hands-Free / Speaker On' : 'Standard Output'}
             className={`inline-flex h-12 w-12 items-center justify-center rounded-full transition-colors ${
-              !isSpeakerOn ? 'bg-slate-600 text-white' : 'bg-slate-800 text-white hover:bg-slate-700'
+              isSpeakerOn
+                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
             }`}
           >
-            {isSpeakerOn ? <Volume2 className="h-5 w-5" /> : <VolumeX className="h-5 w-5" />}
+            {isSpeakerOn ? <Volume2 className="h-5 w-5" /> : <Volume1 className="h-5 w-5" />}
           </button>
           <button
             type="button"
@@ -318,14 +439,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           </button>
           <button
             type="button"
-            onClick={onToggleSpeaker}
-            aria-label={isSpeakerOn ? 'Mute speaker' : 'Unmute speaker'}
-            title={isSpeakerOn ? 'Speaker on' : 'Speaker muted'}
+            onClick={handleSpeakerToggle}
+            aria-label={isSpeakerOn ? 'Switch off speaker / hands-free' : 'Turn on speaker / hands-free'}
+            title={isSpeakerOn ? 'Hands-Free / Speaker On' : 'Standard Output'}
             className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
-              !isSpeakerOn ? 'bg-slate-600 text-white' : 'bg-slate-800 text-white hover:bg-slate-700'
+              isSpeakerOn
+                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
             }`}
           >
-            {isSpeakerOn ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            {isSpeakerOn ? <Volume2 className="h-3.5 w-3.5" /> : <Volume1 className="h-3.5 w-3.5" />}
           </button>
           <button
             type="button"
@@ -341,3 +464,4 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     </div>
   );
 };
+

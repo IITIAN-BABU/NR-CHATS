@@ -99,7 +99,7 @@ export function useIncomingMessageNotifier({
     }
   }, [currentUid, dismissBanner]);
 
-  // Unlock Web Audio context safely on the user's first tap/click inside the app
+  // Unlock Web Audio context safely on the user's first pointer or key tap inside the app
   useEffect(() => {
     try {
       const unlockOnce = () => {
@@ -107,9 +107,11 @@ export function useIncomingMessageNotifier({
       };
       window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
       window.addEventListener('click', unlockOnce, { once: true, passive: true });
+      window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
       return () => {
         window.removeEventListener('pointerdown', unlockOnce);
         window.removeEventListener('click', unlockOnce);
+        window.removeEventListener('keydown', unlockOnce);
       };
     } catch {
       return undefined;

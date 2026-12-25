@@ -4016,6 +4016,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             isMuted={webrtcCall.isMuted}
             isCameraOff={webrtcCall.isCameraOff}
             isSpeakerOn={webrtcCall.isSpeakerOn}
+            ringBlocked={webrtcCall.ringBlocked}
             callDurationSec={webrtcCall.callDurationSec}
             connectionState={webrtcCall.connectionState}
             onAccept={() => void webrtcCall.acceptIncomingCall()}
@@ -4024,6 +4025,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             onToggleMute={webrtcCall.toggleMute}
             onToggleCamera={webrtcCall.toggleCamera}
             onToggleSpeaker={webrtcCall.toggleSpeaker}
+            onUnmuteRing={webrtcCall.retryRingtone}
+            onNotice={showToast}
           />
         )}
       </Suspense>
