@@ -45,7 +45,11 @@ import {
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
 import { purgeDeletedEntityFromAllCaches } from '../lib/chatCache';
-import { decryptMessageText } from '../lib/crypto';
+import {
+  decryptMessageText,
+  isValidImageDataUrl,
+  resolveMessageImageSrc,
+} from '../lib/crypto';
 import { ADMIN_EMAIL, auth, db, isAdminEmail } from '../lib/firebaseConfig';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import {
@@ -415,6 +419,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               return {
                 ...m,
                 plaintext: 'This message was deleted',
+                decryptedOk: true,
+              } satisfies AuditMessageView;
+            }
+            const imgSrc = resolveMessageImageSrc(m);
+            if (m.type === 'image' || Boolean(imgSrc)) {
+              const caption =
+                typeof m.caption === 'string' && m.caption.trim()
+                  ? m.caption.trim()
+                  : typeof m.text === 'string' && !isValidImageDataUrl(m.text.trim())
+                  ? m.text.trim()
+                  : '';
+              return {
+                ...m,
+                ...(imgSrc ? { imageData: imgSrc } : {}),
+                plaintext: caption ? `📷 ${caption}` : '📷 Photo',
                 decryptedOk: true,
               } satisfies AuditMessageView;
             }
@@ -1057,6 +1076,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             return {
               ...m,
               plaintext: 'This message was deleted',
+              decryptedOk: true,
+            } satisfies AuditMessageView;
+          }
+          const imgSrc = resolveMessageImageSrc(m);
+          if (m.type === 'image' || Boolean(imgSrc)) {
+            const caption =
+              typeof m.caption === 'string' && m.caption.trim()
+                ? m.caption.trim()
+                : typeof m.text === 'string' && !isValidImageDataUrl(m.text.trim())
+                ? m.text.trim()
+                : '';
+            return {
+              ...m,
+              ...(imgSrc ? { imageData: imgSrc } : {}),
+              plaintext: caption ? `📷 ${caption}` : '📷 Photo',
               decryptedOk: true,
             } satisfies AuditMessageView;
           }
@@ -2081,6 +2115,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     {senderName}
                                     {senderNum ? ` · ${formatNrNumber(senderNum)}` : ''}
                                   </p>
+                                  {!msg.isDeletedForEveryone && resolveMessageImageSrc(msg) && (
+                                    <img
+                                      src={resolveMessageImageSrc(msg) || undefined}
+                                      alt={msg.plaintext || 'Shared photo'}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="mb-1.5 block max-h-60 w-full max-w-[240px] rounded-lg object-cover"
+                                    />
+                                  )}
                                   <p
                                     className={`text-[13.5px] leading-snug whitespace-pre-wrap break-words ${
                                       !msg.decryptedOk
@@ -2568,6 +2611,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {formatMessageTime(msg.createdAt)} · {formatJoinDate(msg.createdAt)}
                           </span>
                         </div>
+                        {!msg.isDeletedForEveryone && resolveMessageImageSrc(msg) && (
+                          <img
+                            src={resolveMessageImageSrc(msg) || undefined}
+                            alt={msg.plaintext || 'Shared photo'}
+                            loading="lazy"
+                            decoding="async"
+                            className="mt-2 block max-h-60 w-full max-w-[260px] rounded-lg object-cover"
+                          />
+                        )}
                         <p
                           className={`mt-1.5 text-sm whitespace-pre-wrap break-words ${
                             msg.decryptedOk

@@ -25,6 +25,8 @@ interface SerializedCachedThread {
   isLocked: boolean;
   updatedAtMs: number;
   lastMessageAtMs: number;
+  type?: 'text' | 'image';
+  imageData?: string;
 }
 
 interface StoredCachePayload {
@@ -50,6 +52,13 @@ function toTimestampStub(ms: number): Timestamp | null {
   } as unknown as Timestamp;
 }
 
+function safePreviewText(preview?: string, lastMessage?: string): string {
+  const raw = preview || lastMessage || '';
+  if (!raw) return 'Tap to view chat';
+  if (raw.startsWith('data:image/')) return '📷 Photo';
+  return raw;
+}
+
 export function readCachedThreads(uid: string): DecryptedChatThread[] {
   if (!uid) return [];
   try {
@@ -71,7 +80,7 @@ export function readCachedThreads(uid: string): DecryptedChatThread[] {
       lastMessageSenderId: item.lastMessageSenderId || item.lastSenderId || '',
       lastMessageCiphertext: '',
       lastMessageIv: '',
-      lastMessagePreview: item.lastMessagePreview || item.lastMessage || 'Tap to view chat',
+      lastMessagePreview: safePreviewText(item.lastMessagePreview, item.lastMessage),
       lastMessageOk: item.lastMessageOk !== false,
       unreadCounts: { [uid]: Number(item.unreadCount || 0) },
       unreadCount: Number(item.unreadCount || 0),
@@ -82,6 +91,8 @@ export function readCachedThreads(uid: string): DecryptedChatThread[] {
       updatedAt: toTimestampStub(Number(item.updatedAtMs || 0)),
       lastMessageAt: toTimestampStub(Number(item.lastMessageAtMs || 0)),
       createdAt: toTimestampStub(Number(item.updatedAtMs || 0)),
+      ...(item.type ? { type: item.type } : {}),
+      ...(item.imageData ? { imageData: item.imageData } : {}),
     })) as DecryptedChatThread[];
   } catch {
     return [];
@@ -90,35 +101,48 @@ export function readCachedThreads(uid: string): DecryptedChatThread[] {
 
 export function writeCachedThreads(uid: string, threads: DecryptedChatThread[]): void {
   if (!uid) return;
+  const key = `${CHAT_CACHE_PREFIX}${uid}`;
+  const buildPayload = (includeImageData: boolean): StoredCachePayload => ({
+    savedAt: Date.now(),
+    threads: threads.slice(0, MAX_CACHED_THREADS).map((t) => {
+      const extra = t as DecryptedChatThread & { type?: 'text' | 'image'; imageData?: string };
+      return {
+        chatId: t.chatId,
+        participantIds: t.participantIds,
+        peerUid: t.peerUid,
+        peerName: t.peerName,
+        peerNumber: t.peerNumber,
+        lastMessage:
+          typeof t.lastMessage === 'string' && t.lastMessage.startsWith('data:image/')
+            ? '📷 Photo'
+            : t.lastMessage,
+        lastSenderId: t.lastSenderId,
+        lastMessageSenderId: t.lastMessageSenderId,
+        lastMessagePreview: safePreviewText(t.lastMessagePreview, t.lastMessage),
+        lastMessageOk: t.lastMessageOk,
+        unreadCount: t.unreadCount,
+        blockedByMe: t.blockedByMe,
+        blockedByPeer: t.blockedByPeer,
+        isLocked: t.isLocked,
+        updatedAtMs: getMillisSafe(t.updatedAt),
+        lastMessageAtMs: getMillisSafe(t.lastMessageAt),
+        ...(extra.type ? { type: extra.type } : {}),
+        ...(includeImageData && typeof extra.imageData === 'string' ? { imageData: extra.imageData } : {}),
+      };
+    }),
+  });
+
   try {
-    const compact: SerializedCachedThread[] = threads.slice(0, MAX_CACHED_THREADS).map((t) => ({
-      chatId: t.chatId,
-      participantIds: t.participantIds,
-      peerUid: t.peerUid,
-      peerName: t.peerName,
-      peerNumber: t.peerNumber,
-      lastMessage: t.lastMessage,
-      lastSenderId: t.lastSenderId,
-      lastMessageSenderId: t.lastMessageSenderId,
-      lastMessagePreview: t.lastMessagePreview,
-      lastMessageOk: t.lastMessageOk,
-      unreadCount: t.unreadCount,
-      blockedByMe: t.blockedByMe,
-      blockedByPeer: t.blockedByPeer,
-      isLocked: t.isLocked,
-      updatedAtMs: getMillisSafe(t.updatedAt),
-      lastMessageAtMs: getMillisSafe(t.lastMessageAt),
-    }));
-
-    const payload: StoredCachePayload = {
-      savedAt: Date.now(),
-      threads: compact,
-    };
-
-    localStorage.setItem(`${CHAT_CACHE_PREFIX}${uid}`, JSON.stringify(payload));
+    localStorage.setItem(key, JSON.stringify(buildPayload(true)));
     pruneStaleLocalCaches(uid);
   } catch {
-    // Ignore storage quota errors safely
+    // Quota fallback: preserve thread metadata and type fields without oversized inline image blobs
+    try {
+      pruneStaleLocalCaches(uid);
+      localStorage.setItem(key, JSON.stringify(buildPayload(false)));
+    } catch {
+      // Ignore storage quota errors safely
+    }
   }
 }
 

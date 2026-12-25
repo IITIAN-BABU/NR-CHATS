@@ -179,15 +179,57 @@ async function deriveConversationKey(
   return derivedKey;
 }
 
+export function isValidImageDataUrl(value: unknown): boolean {
+  return typeof value === 'string' && value.startsWith('data:image/');
+}
+
+export function isValidImageSource(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('blob:')
+  );
+}
+
+export function resolveMessageImageSrc(msg: {
+  imageData?: unknown;
+  imageUrl?: unknown;
+  text?: unknown;
+  plaintext?: unknown;
+}): string | null {
+  if (typeof msg.imageData === 'string' && isValidImageSource(msg.imageData)) {
+    return msg.imageData.trim();
+  }
+  if (typeof msg.imageUrl === 'string' && isValidImageSource(msg.imageUrl)) {
+    return msg.imageUrl.trim();
+  }
+  if (typeof msg.text === 'string' && isValidImageDataUrl(msg.text.trim())) {
+    return msg.text.trim();
+  }
+  if (typeof msg.plaintext === 'string' && isValidImageDataUrl(msg.plaintext.trim())) {
+    return msg.plaintext.trim();
+  }
+  return null;
+}
+
 export async function decryptMessageText(
   ciphertext: string,
   iv: string,
   chatId: string,
   participantIds: string[],
   customPassphrase?: string
-): Promise<{ text: string; ok: boolean }> {
+): Promise<{ text: string; ok: boolean; errorName?: string }> {
   if (!ciphertext || !iv) {
+    // Never fail when encryption metadata is absent; preserve plain image data URLs as-is
+    if (isValidImageSource(ciphertext)) {
+      return { text: ciphertext.trim(), ok: true };
+    }
     return { text: '', ok: true };
+  }
+  if (isValidImageSource(ciphertext)) {
+    return { text: ciphertext.trim(), ok: true };
   }
   try {
     const passphrase = customPassphrase ?? getSavedChatPassphrase(chatId);
@@ -205,10 +247,20 @@ export async function decryptMessageText(
       text: new TextDecoder().decode(decryptedBuffer),
       ok: true,
     };
-  } catch {
+  } catch (err) {
+    const errorName =
+      err instanceof Error && err.name ? err.name : typeof err === 'object' && err !== null ? 'CryptoError' : 'UnknownError';
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    console.warn('[NR CHATS] decryptMessageText failed:', {
+      errorName,
+      errorMessage,
+      chatId,
+      field: 'ciphertext',
+    });
     return {
-      text: 'Locked message — check shared passphrase',
+      text: 'Unable to decrypt message',
       ok: false,
+      errorName,
     };
   }
 }

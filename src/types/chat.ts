@@ -74,6 +74,8 @@ export interface EncryptedMessage {
   iv?: string;
   type?: 'text' | 'image';
   imageData?: string;
+  imageUrl?: string;
+  caption?: string;
   text?: string;
   status: MessageStatus;
   createdAt: Timestamp | null;

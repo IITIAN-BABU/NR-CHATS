@@ -64,6 +64,9 @@ import {
   decryptMessageText,
   getChatId,
   isValidAuthUid,
+  isValidImageDataUrl,
+  isValidImageSource,
+  resolveMessageImageSrc,
   resolvePeerUid,
 } from '../lib/crypto';
 import {
@@ -178,7 +181,7 @@ function canManageMessageDelete(
 }
 
 function buildDeleteForEveryonePayload(
-  msg: Pick<EncryptedMessage, 'ciphertext' | 'iv' | 'imageData'>
+  msg: Pick<EncryptedMessage, 'ciphertext' | 'iv' | 'imageData' | 'imageUrl'>
 ): UpdateData<DocumentData> {
   const payload: UpdateData<DocumentData> = {
     text: 'This message was deleted',
@@ -192,13 +195,24 @@ function buildDeleteForEveryonePayload(
   if (msg.imageData !== undefined) {
     payload.imageData = deleteField();
   }
+  if (msg.imageUrl !== undefined) {
+    payload.imageUrl = deleteField();
+  }
   return payload;
 }
 
 function getPreviewForMessage(msg: DecryptedMessageView): string {
   if (msg.isDeletedForEveryone) return 'This message was deleted';
-  if (msg.type === 'image' || Boolean(msg.imageData)) {
-    const caption = (typeof msg.text === 'string' && msg.text.trim()) || (msg.decryptedOk ? msg.plaintext.trim() : '');
+  const imgSrc = resolveMessageImageSrc(msg);
+  if (msg.type === 'image' || Boolean(imgSrc)) {
+    const captionCandidates = [
+      msg.decryptedOk && typeof msg.plaintext === 'string' && !isValidImageDataUrl(msg.plaintext)
+        ? msg.plaintext.trim()
+        : '',
+      typeof msg.caption === 'string' ? msg.caption.trim() : '',
+      typeof msg.text === 'string' && !isValidImageDataUrl(msg.text) ? msg.text.trim() : '',
+    ];
+    const caption = captionCandidates.find(Boolean) || '';
     return caption ? `📷 ${caption}` : '📷 Photo';
   }
   if (msg.decryptedOk && msg.plaintext) return msg.plaintext;
@@ -246,17 +260,24 @@ const MessageBubble = React.memo<MessageBubbleProps>(
   }) => {
     const isDeletedEverywhere = Boolean(msg.isDeletedForEveryone);
     const isPending = msg.id.startsWith('pending_');
-    const isImageMessage =
-      !isDeletedEverywhere &&
-      (msg.type === 'image' || Boolean(msg.imageData)) &&
-      typeof msg.imageData === 'string' &&
-      msg.imageData.startsWith('data:image/');
-    const imageCaption =
-      isImageMessage && msg.decryptedOk && msg.plaintext.trim().length > 0
-        ? msg.plaintext.trim()
-        : isImageMessage && typeof msg.text === 'string' && msg.text.trim().length > 0
-        ? msg.text.trim()
-        : '';
+    const resolvedImageSrc = !isDeletedEverywhere ? resolveMessageImageSrc(msg) : null;
+    const isImageMessage = Boolean(resolvedImageSrc);
+    const isUnresolvedImage = !isDeletedEverywhere && !isImageMessage && msg.type === 'image';
+    const hasEncryptionMetadata = Boolean(msg.ciphertext && msg.iv);
+    const imageCaption = isImageMessage
+      ? (msg.decryptedOk &&
+        typeof msg.plaintext === 'string' &&
+        !isValidImageDataUrl(msg.plaintext) &&
+        msg.plaintext.trim().length > 0
+          ? msg.plaintext.trim()
+          : typeof msg.caption === 'string' && msg.caption.trim().length > 0
+          ? msg.caption.trim()
+          : typeof msg.text === 'string' &&
+            !isValidImageDataUrl(msg.text) &&
+            msg.text.trim().length > 0
+          ? msg.text.trim()
+          : '')
+      : '';
     return (
       <div
         onClick={multiSelectMode ? () => onToggleSelect(msg.id) : undefined}
@@ -385,20 +406,20 @@ const MessageBubble = React.memo<MessageBubbleProps>(
                 <Ban className="h-3.5 w-3.5 shrink-0" />
                 <span>This message was deleted</span>
               </span>
-            ) : isImageMessage && msg.imageData ? (
+            ) : isImageMessage && resolvedImageSrc ? (
               <div className="space-y-1.5 pt-0.5">
                 <button
                   type="button"
                   onClick={(e) => {
                     if (multiSelectMode) return;
                     e.stopPropagation();
-                    onOpenImage(msg.imageData as string, imageCaption || undefined);
+                    onOpenImage(resolvedImageSrc, imageCaption || undefined);
                   }}
                   aria-label={imageCaption ? `View image: ${imageCaption}` : 'View image fullscreen'}
                   className="block overflow-hidden rounded-lg bg-black/5 dark:bg-white/5 focus:outline-none focus:ring-2 focus:ring-emerald-500/60"
                 >
                   <img
-                    src={msg.imageData}
+                    src={resolvedImageSrc}
                     alt={imageCaption || 'Shared photo'}
                     loading="lazy"
                     decoding="async"
@@ -407,10 +428,15 @@ const MessageBubble = React.memo<MessageBubbleProps>(
                 </button>
                 {imageCaption && <span className="block break-words">{imageCaption}</span>}
               </div>
-            ) : !msg.decryptedOk ? (
+            ) : isUnresolvedImage && !(hasEncryptionMetadata && !msg.decryptedOk) ? (
+              <span className="italic text-slate-500 dark:text-slate-300/80 inline-flex items-center gap-1.5 text-[13.5px]">
+                <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>{msg.caption || 'Photo unavailable'}</span>
+              </span>
+            ) : !msg.decryptedOk && hasEncryptionMetadata ? (
               <span className="italic opacity-85 inline-flex items-center gap-1.5">
                 <Lock className="h-3.5 w-3.5 shrink-0" />
-                <span>{msg.plaintext}</span>
+                <span>{msg.plaintext || 'Unable to decrypt message'}</span>
               </span>
             ) : (
               <span>{msg.plaintext}</span>
@@ -1595,13 +1621,86 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
             let plaintext = '';
             let decryptedOk = false;
+            let resolvedImageData =
+              typeof m.imageData === 'string' && isValidImageSource(m.imageData)
+                ? m.imageData.trim()
+                : undefined;
+            const resolvedImageUrl =
+              typeof m.imageUrl === 'string' && isValidImageSource(m.imageUrl)
+                ? m.imageUrl.trim()
+                : undefined;
+            const rawTextIsImage = typeof m.text === 'string' && isValidImageDataUrl(m.text.trim());
+            const plainCaption =
+              typeof m.caption === 'string' && m.caption.trim().length > 0
+                ? m.caption.trim()
+                : typeof m.text === 'string' && !rawTextIsImage
+                ? m.text
+                : '';
+            if (!resolvedImageData && !resolvedImageUrl && rawTextIsImage && typeof m.text === 'string') {
+              resolvedImageData = m.text.trim();
+            }
+
+            const hasValidImage = Boolean(resolvedImageData || resolvedImageUrl);
+            const isImageDoc = m.type === 'image' || hasValidImage;
 
             if (m.isDeletedForEveryone) {
               plaintext = 'This message was deleted';
               decryptedOk = true;
-            } else if (m.type === 'image' || Boolean(m.imageData)) {
-              plaintext = typeof m.text === 'string' ? m.text : '';
-              decryptedOk = true;
+            } else if (isImageDoc) {
+              if (m.ciphertext && m.iv) {
+                if (isValidImageSource(m.ciphertext)) {
+                  if (!resolvedImageData && !resolvedImageUrl) {
+                    resolvedImageData = m.ciphertext.trim();
+                  }
+                  plaintext = plainCaption;
+                  decryptedOk = true;
+                } else {
+                  let res = await decryptMessageText(
+                    m.ciphertext,
+                    m.iv,
+                    effectiveChatId,
+                    msgParticipantIds
+                  );
+                  if (!res.ok && effectiveChatId !== activeChatId) {
+                    const retry = await decryptMessageText(
+                      m.ciphertext,
+                      m.iv,
+                      activeChatId,
+                      threadParticipantIds
+                    );
+                    if (retry.ok) res = retry;
+                  }
+                  if (res.ok) {
+                    if (isValidImageSource(res.text)) {
+                      if (!resolvedImageData && !resolvedImageUrl) {
+                        resolvedImageData = res.text.trim();
+                      }
+                      plaintext = plainCaption;
+                    } else {
+                      plaintext = res.text || plainCaption;
+                    }
+                    decryptedOk = true;
+                  } else {
+                    console.warn('[NR CHATS] Image message decrypt failed:', {
+                      msgId,
+                      chatId: effectiveChatId,
+                      errorName: res.errorName || 'DecryptError',
+                      field: hasValidImage ? 'caption' : 'imageData/ciphertext',
+                    });
+                    if (hasValidImage) {
+                      // Never hide a valid photo behind a false decrypt error
+                      plaintext = plainCaption;
+                      decryptedOk = true;
+                    } else {
+                      plaintext = 'Unable to decrypt message';
+                      decryptedOk = false;
+                    }
+                  }
+                }
+              } else {
+                plaintext = plainCaption;
+                decryptedOk = true;
+              }
             } else if (m.ciphertext && m.iv) {
               const res = await decryptMessageText(
                 m.ciphertext,
@@ -1625,8 +1724,24 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   decryptedOk = true;
                 }
               }
+
+              if (!decryptedOk) {
+                console.warn('[NR CHATS] Text message decrypt failed:', {
+                  msgId,
+                  chatId: effectiveChatId,
+                  errorName: res.errorName || 'DecryptError',
+                  field: 'ciphertext',
+                });
+              } else if (isValidImageDataUrl(plaintext.trim())) {
+                resolvedImageData = plaintext.trim();
+                plaintext = plainCaption;
+              }
             } else if (typeof m.text === 'string' && m.text.length > 0) {
               plaintext = m.text;
+              decryptedOk = true;
+            } else {
+              // Missing encryption metadata and empty text should not raise a false decrypt error
+              plaintext = '';
               decryptedOk = true;
             }
 
@@ -1654,6 +1769,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 ...m,
                 id: msgId,
                 chatId: effectiveChatId,
+                ...(resolvedImageData ? { imageData: resolvedImageData } : {}),
+                ...(resolvedImageUrl ? { imageUrl: resolvedImageUrl } : {}),
                 recipientId: msgRecipient || m.recipientId,
                 receiverId: m.receiverId || msgRecipient || undefined,
                 status: m.status || 'sent',
