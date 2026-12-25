@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Unsubscribe } from 'firebase/firestore';
+import {
+  CALLS_DISABLED_MESSAGE,
+  VIDEO_CALLS_DISABLED_MESSAGE,
+} from '../lib/appControls';
 import { auth } from '../lib/firebaseConfig';
 import { formatNrNumber, isValidTenDigitNumber } from '../lib/formatters';
 import {
@@ -45,6 +49,8 @@ interface UseWebRTCCallOptions {
   currentUid: string;
   currentName: string;
   currentNrId: string;
+  callsEnabled?: boolean;
+  videoCallsEnabled?: boolean;
   onNotice?: (message: string) => void;
 }
 
@@ -54,6 +60,8 @@ export function useWebRTCCall({
   currentUid,
   currentName,
   currentNrId,
+  callsEnabled = true,
+  videoCallsEnabled = true,
   onNotice,
 }: UseWebRTCCallOptions) {
   const [phase, setPhase] = useState<CallPhase>('idle');
@@ -83,9 +91,13 @@ export function useWebRTCCall({
   const remoteAnswerSetRef = useRef(false);
   const phaseRef = useRef<CallPhase>('idle');
   const onNoticeRef = useRef(onNotice);
+  const callsEnabledRef = useRef(callsEnabled);
+  const videoCallsEnabledRef = useRef(videoCallsEnabled);
 
   phaseRef.current = phase;
   onNoticeRef.current = onNotice;
+  callsEnabledRef.current = callsEnabled;
+  videoCallsEnabledRef.current = videoCallsEnabled;
 
   const stopDurationTimer = useCallback(() => {
     if (durationTimerRef.current !== null) {
@@ -205,6 +217,14 @@ export function useWebRTCCall({
       }
       if (phaseRef.current !== 'idle') {
         onNoticeRef.current?.('You are already on another call.');
+        return;
+      }
+      if (!callsEnabledRef.current) {
+        onNoticeRef.current?.(CALLS_DISABLED_MESSAGE);
+        return;
+      }
+      if (type === 'video' && !videoCallsEnabledRef.current) {
+        onNoticeRef.current?.(VIDEO_CALLS_DISABLED_MESSAGE);
         return;
       }
 
@@ -372,6 +392,27 @@ export function useWebRTCCall({
   const acceptIncomingCall = useCallback(async () => {
     const incoming = incomingCall;
     if (!incoming || !incoming.offer?.sdp) return;
+
+    if (!callsEnabledRef.current) {
+      onNoticeRef.current?.(CALLS_DISABLED_MESSAGE);
+      stopCallRing(incoming.callId);
+      setRingBlocked(false);
+      handledCallIdsRef.current.add(incoming.callId);
+      setIncomingCall(null);
+      setPhase('idle');
+      await updateCallStatus(incoming.callId, 'declined');
+      return;
+    }
+    if (incoming.type === 'video' && !videoCallsEnabledRef.current) {
+      onNoticeRef.current?.(VIDEO_CALLS_DISABLED_MESSAGE);
+      stopCallRing(incoming.callId);
+      setRingBlocked(false);
+      handledCallIdsRef.current.add(incoming.callId);
+      setIncomingCall(null);
+      setPhase('idle');
+      await updateCallStatus(incoming.callId, 'declined');
+      return;
+    }
 
     stopCallRing(incoming.callId);
     setRingBlocked(false);
@@ -619,6 +660,16 @@ export function useWebRTCCall({
           return;
         }
         if (handledCallIdsRef.current.has(call.callId)) return;
+        if (!callsEnabledRef.current) {
+          handledCallIdsRef.current.add(call.callId);
+          void updateCallStatus(call.callId, 'declined');
+          return;
+        }
+        if (call.type === 'video' && !videoCallsEnabledRef.current) {
+          handledCallIdsRef.current.add(call.callId);
+          void updateCallStatus(call.callId, 'declined');
+          return;
+        }
         if (phaseRef.current !== 'idle' && phaseRef.current !== 'incoming') {
           return;
         }
@@ -634,6 +685,46 @@ export function useWebRTCCall({
       unsubscribe();
     };
   }, [currentUid]);
+
+  // Immediately end/decline active, outgoing, or incoming calls if Admin disables calling mid-call
+  useEffect(() => {
+    if (!callsEnabled) {
+      if (activeCallIdRef.current) {
+        onNoticeRef.current?.(CALLS_DISABLED_MESSAGE);
+        void endCall();
+      } else if (incomingCall) {
+        const pendingId = incomingCall.callId;
+        stopCallRing(pendingId);
+        setRingBlocked(false);
+        handledCallIdsRef.current.add(pendingId);
+        setIncomingCall(null);
+        if (phaseRef.current === 'incoming') {
+          setPhase('idle');
+        }
+        onNoticeRef.current?.(CALLS_DISABLED_MESSAGE);
+        void updateCallStatus(pendingId, 'declined');
+      }
+      return;
+    }
+
+    if (!videoCallsEnabled) {
+      if (activeCall?.type === 'video' && activeCallIdRef.current) {
+        onNoticeRef.current?.(VIDEO_CALLS_DISABLED_MESSAGE);
+        void endCall();
+      } else if (incomingCall?.type === 'video') {
+        const pendingId = incomingCall.callId;
+        stopCallRing(pendingId);
+        setRingBlocked(false);
+        handledCallIdsRef.current.add(pendingId);
+        setIncomingCall(null);
+        if (phaseRef.current === 'incoming') {
+          setPhase('idle');
+        }
+        onNoticeRef.current?.(VIDEO_CALLS_DISABLED_MESSAGE);
+        void updateCallStatus(pendingId, 'declined');
+      }
+    }
+  }, [callsEnabled, videoCallsEnabled, activeCall?.type, incomingCall, endCall]);
 
   // Guaranteed cleanup of media tracks, PeerConnection, timers, and listeners on unmount/unload
   useEffect(() => {

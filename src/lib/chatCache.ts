@@ -67,9 +67,18 @@ export function readCachedThreads(uid: string): DecryptedChatThread[] {
     const parsed = JSON.parse(raw) as Partial<StoredCachePayload> | null;
     if (!parsed || !Array.isArray(parsed.threads)) return [];
 
-    return parsed.threads.slice(0, MAX_CACHED_THREADS).map((item) => ({
-      chatId: item.chatId,
-      participantIds: Array.isArray(item.participantIds) ? item.participantIds : [uid, item.peerUid].sort(),
+    return parsed.threads
+      .slice(0, MAX_CACHED_THREADS)
+      .filter((item) => {
+        if (!item?.chatId || !item?.peerUid) return false;
+        if (Array.isArray(item.participantIds)) {
+          return item.participantIds.includes(uid);
+        }
+        return false;
+      })
+      .map((item) => ({
+        chatId: item.chatId,
+        participantIds: Array.isArray(item.participantIds) ? item.participantIds : [uid, item.peerUid].sort(),
       participantNames: { [item.peerUid]: item.peerName },
       participantNumbers: { [item.peerUid]: item.peerNumber },
       peerUid: item.peerUid,
@@ -104,7 +113,10 @@ export function writeCachedThreads(uid: string, threads: DecryptedChatThread[]):
   const key = `${CHAT_CACHE_PREFIX}${uid}`;
   const buildPayload = (includeImageData: boolean): StoredCachePayload => ({
     savedAt: Date.now(),
-    threads: threads.slice(0, MAX_CACHED_THREADS).map((t) => {
+    threads: threads
+      .filter((t) => Array.isArray(t.participantIds) && t.participantIds.includes(uid))
+      .slice(0, MAX_CACHED_THREADS)
+      .map((t) => {
       const extra = t as DecryptedChatThread & { type?: 'text' | 'image'; imageData?: string };
       return {
         chatId: t.chatId,

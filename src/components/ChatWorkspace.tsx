@@ -61,6 +61,14 @@ import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import { useIncomingMessageNotifier } from '../hooks/useIncomingMessageNotifier';
 import { useWebRTCCall } from '../hooks/useWebRTCCall';
 import {
+  CALLS_DISABLED_MESSAGE,
+  DEFAULT_APP_CONTROLS,
+  IMAGE_DISABLED_MESSAGE,
+  VIDEO_CALLS_DISABLED_MESSAGE,
+  subscribeAppControls,
+  type AppControls,
+} from '../lib/appControls';
+import {
   decryptMessageText,
   getChatId,
   isValidAuthUid,
@@ -761,6 +769,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [messagesSyncNonce, setMessagesSyncNonce] = useState(0);
   const [pendingImage, setPendingImage] = useState<CompressedImageResult | null>(null);
   const [imageCompressing, setImageCompressing] = useState(false);
+  const [appControls, setAppControls] = useState<AppControls>(() => ({ ...DEFAULT_APP_CONTROLS }));
+  const imagesEnabled = appControls.imagesEnabled;
   const [lightboxImage, setLightboxImage] = useState<{ src: string; caption?: string } | null>(null);
   const [permDeleteTarget, setPermDeleteTarget] = useState<
     | { mode: 'single'; msg: DecryptedMessageView }
@@ -981,6 +991,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     currentUid: profile.uid,
     currentName: profile.displayName,
     currentNrId: profile.nrNumber,
+    callsEnabled: appControls.callsEnabled,
+    videoCallsEnabled: appControls.videoCallsEnabled,
     onNotice: showToast,
   });
 
@@ -1196,6 +1208,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
       for (const [docId, raw] of combinedDocs.entries()) {
         try {
+          const hasUidInParticipantIds =
+            Array.isArray(raw.participantIds) && raw.participantIds.includes(uid);
+          const hasUidInLegacyParticipants =
+            Array.isArray((raw as { participants?: unknown }).participants) &&
+            ((raw as { participants: unknown[] }).participants).includes(uid);
+          if (!hasUidInParticipantIds && !hasUidInLegacyParticipants) {
+            continue;
+          }
+
           const rawPeerUid = Array.isArray(raw.participantIds)
             ? raw.participantIds.find((id) => id !== uid)
             : Array.isArray((raw as { participants?: unknown }).participants)
@@ -1303,6 +1324,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
         } catch (rowErr) {
           console.warn('[NR CHATS] Fallback render for chat row:', docId, rowErr);
+          const hasUidInParticipantIds =
+            Array.isArray(raw.participantIds) && raw.participantIds.includes(uid);
+          const hasUidInLegacyParticipants =
+            Array.isArray((raw as { participants?: unknown }).participants) &&
+            ((raw as { participants: unknown[] }).participants).includes(uid);
+          if (!hasUidInParticipantIds && !hasUidInLegacyParticipants) {
+            continue;
+          }
           const rawPeerUid = Array.isArray(raw.participantIds)
             ? raw.participantIds.find((id) => id !== uid)
             : Array.isArray((raw as { participants?: unknown }).participants)
@@ -1799,15 +1828,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           }
           isInitialSnapshot = false;
         } else {
-          // Deduplicated notification + sound for genuinely new peer messages in this active chat
+          // Deduplicated recipient-only notification + sound for genuinely new peer messages in this active chat
           const isMuted = Boolean(mutedChatsRefForMsg.current[activeChatId]);
           const isAppHidden =
             typeof document !== 'undefined' &&
             (document.hidden || document.visibilityState !== 'visible');
+          const isCurrentUserParticipant = currentThread
+            ? Array.isArray(currentThread.participantIds) &&
+              currentThread.participantIds.includes(profile.uid)
+            : activeChatId.split('_').includes(profile.uid);
           for (const item of decryptedEntries) {
+            if (!isCurrentUserParticipant) break;
             if (!addedDocIds.has(item.msgId)) continue;
             if (notifiedMsgIdsRef.current.has(item.msgId)) continue;
             if (item.view.senderId === profile.uid) continue;
+            const recipientUid = item.view.recipientId || item.view.receiverId || '';
+            if (recipientUid && recipientUid !== profile.uid) continue;
             if (item.view.deletedFor?.includes(profile.uid)) continue;
             if (item.view.isDeletedForEveryone) continue;
 
@@ -2664,10 +2700,32 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     showToast('Chat lock removed.');
   };
 
+  // Subscribe to shared appConfig/controls (defaults all features enabled if doc is missing)
+  useEffect(() => {
+    return subscribeAppControls((controls) => {
+      setAppControls(controls);
+    });
+  }, []);
+
+  // Immediately clear any selected/compressing photo if Admin disables image sending
+  useEffect(() => {
+    if (!imagesEnabled) {
+      setPendingImage(null);
+      setImageCompressing(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  }, [imagesEnabled]);
+
   const handlePickImage = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       e.target.value = '';
+      if (!imagesEnabled) {
+        showToast(IMAGE_DISABLED_MESSAGE);
+        return;
+      }
       if (!file) return;
       if (!file.type || !file.type.startsWith('image/')) {
         showToast('Please select a valid image file.');
@@ -2691,7 +2749,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         setImageCompressing(false);
       }
     },
-    [showToast]
+    [imagesEnabled, showToast]
   );
 
   const handleOpenImageLightbox = useCallback((src: string, caption?: string) => {
@@ -2729,6 +2787,11 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       return;
     }
     const imageToSend = pendingImage;
+    if (imageToSend && !imagesEnabled) {
+      setPendingImage(null);
+      showToast(IMAGE_DISABLED_MESSAGE);
+      return;
+    }
     if (imageToSend?.exceedsCap) {
       showToast('Image exceeds the 250 KB safe limit. Please pick a smaller photo.');
       return;
@@ -4131,7 +4194,26 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                             peerStatusByChatId[activeChatId]?.status === 'replaced'))
                     );
                     const callDisabled = peerUnavailable || webrtcCall.phase !== 'idle';
+                    const voiceDisabled = callDisabled || !appControls.callsEnabled;
+                    const videoDisabled =
+                      callDisabled || !appControls.callsEnabled || !appControls.videoCallsEnabled;
+                    const voiceTitle = !appControls.callsEnabled
+                      ? CALLS_DISABLED_MESSAGE
+                      : 'Voice Call';
+                    const videoTitle = !appControls.callsEnabled
+                      ? CALLS_DISABLED_MESSAGE
+                      : !appControls.videoCallsEnabled
+                      ? VIDEO_CALLS_DISABLED_MESSAGE
+                      : 'Video Call';
                     const startPeerCall = (type: 'audio' | 'video') => {
+                      if (!appControls.callsEnabled) {
+                        showToast(CALLS_DISABLED_MESSAGE);
+                        return;
+                      }
+                      if (type === 'video' && !appControls.videoCallsEnabled) {
+                        showToast(VIDEO_CALLS_DISABLED_MESSAGE);
+                        return;
+                      }
                       const peerUid = resolvePeerUid(profile.uid, activeThread, activeThread.chatId);
                       if (!peerUid) {
                         showToast('Cannot call this contact right now.');
@@ -4150,20 +4232,20 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       <>
                         <button
                           type="button"
-                          disabled={callDisabled}
+                          disabled={voiceDisabled}
                           onClick={() => startPeerCall('audio')}
                           aria-label="Voice Call"
-                          title="Voice Call"
+                          title={voiceTitle}
                           className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                         >
                           <Phone className="h-4 w-4" />
                         </button>
                         <button
                           type="button"
-                          disabled={callDisabled}
+                          disabled={videoDisabled}
                           onClick={() => startPeerCall('video')}
                           aria-label="Video Call"
-                          title="Video Call"
+                          title={videoTitle}
                           className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                         >
                           <Video className="h-4 w-4" />
@@ -4561,24 +4643,28 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   )}
 
                   <div className="flex items-end gap-2">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/*"
-                      onChange={handlePickImage}
-                      className="hidden"
-                      aria-hidden="true"
-                    />
-                    <button
-                      type="button"
-                      disabled={imageCompressing}
-                      onClick={() => fileInputRef.current?.click()}
-                      aria-label="Attach photo"
-                      title="Send photo"
-                      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/50 dark:hover:text-emerald-400 disabled:opacity-45 transition-colors shadow-2xs"
-                    >
-                      <ImageIcon className="h-4 w-4" />
-                    </button>
+                    {imagesEnabled && (
+                      <>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*"
+                          onChange={handlePickImage}
+                          className="hidden"
+                          aria-hidden="true"
+                        />
+                        <button
+                          type="button"
+                          disabled={imageCompressing}
+                          onClick={() => fileInputRef.current?.click()}
+                          aria-label="Attach photo"
+                          title="Send photo"
+                          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/50 dark:hover:text-emerald-400 disabled:opacity-45 transition-colors shadow-2xs"
+                        >
+                          <ImageIcon className="h-4 w-4" />
+                        </button>
+                      </>
+                    )}
                     <textarea
                       ref={inputRef}
                       rows={1}

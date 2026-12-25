@@ -152,6 +152,9 @@ export function useIncomingMessageNotifier({
       let latestAlert: IncomingBannerAlert | null = null;
 
       for (const thread of threads) {
+        if (!Array.isArray(thread.participantIds) || !thread.participantIds.includes(currentUid)) {
+          continue;
+        }
         const currentTs = Math.max(
           getMillisSafe(thread.updatedAt),
           getMillisSafe(thread.lastMessageAt)
@@ -162,6 +165,7 @@ export function useIncomingMessageNotifier({
         const senderUid = thread.lastSenderId || thread.lastMessageSenderId || '';
         const hasNewerTimestamp = currentTs > prevTs;
         const isFromOtherUser = Boolean(senderUid) && senderUid !== currentUid;
+        const isParticipant = thread.participantIds.includes(currentUid);
         const isMuted = Boolean(mutedChatsRef.current[thread.chatId]);
         const isAppHidden =
           typeof document !== 'undefined' &&
@@ -173,6 +177,7 @@ export function useIncomingMessageNotifier({
           !isMuted &&
           hasNewerTimestamp &&
           isFromOtherUser &&
+          isParticipant &&
           (isDifferentThread || isAppHidden)
         ) {
           const messageId = `${thread.chatId}-${currentTs}`;
@@ -289,7 +294,14 @@ export function useIncomingMessageNotifier({
         handledUrlChatRef.current = true;
         return;
       }
-      if (threads.some((t) => t.chatId === targetChatId)) {
+      if (
+        threads.some(
+          (t) =>
+            t.chatId === targetChatId &&
+            Array.isArray(t.participantIds) &&
+            t.participantIds.includes(currentUid)
+        )
+      ) {
         handledUrlChatRef.current = true;
         onOpenChatRef.current(targetChatId);
         params.delete('chatId');
@@ -302,7 +314,7 @@ export function useIncomingMessageNotifier({
     } catch {
       handledUrlChatRef.current = true;
     }
-  }, [threads, threadsLoading]);
+  }, [threads, threadsLoading, currentUid]);
 
   return { banner, dismissBanner };
 }

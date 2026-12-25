@@ -417,7 +417,7 @@ service cloud.firestore {
       allow get: if isValidId(chatId)
         && isSignedIn()
         && (isAdmin() || (isActiveUser() && (
-          resource == null
+          (resource == null && request.auth.uid in chatId.split('_'))
           || ('participantIds' in existing() && request.auth.uid in existing().participantIds)
           || ('participants' in existing() && request.auth.uid in existing().participants)
         )));
@@ -648,6 +648,18 @@ service cloud.firestore {
         && incoming().action == 'PERMANENT_DELETE'
         && incoming().deletedAt == request.time;
       allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // /appConfig/controls — Admin Feature Kill Switches
+    // Signed-in users read; only verified Admin can update
+    // ---------------------------------------------------------
+    match /appConfig/{docId} {
+      allow read: if request.auth != null;
+      allow create, update: if request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() == 'rjmathematician0007@gmail.com';
+      allow delete: if false;
     }
   }
 }
