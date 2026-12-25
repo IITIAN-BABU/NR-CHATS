@@ -52,6 +52,7 @@ export interface ChatThread {
   lastMessage?: string;
   lastSenderId?: string;
   lastMessageSenderId: string;
+  lastMessageStatus?: MessageStatus;
   lastMessageAt: Timestamp | null;
   unreadCounts: Record<string, number>;
   blockedBy?: string[];

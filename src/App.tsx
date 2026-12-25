@@ -1,7 +1,19 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { doc, getDoc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+} from 'firebase/firestore';
 import { auth, db, isAdminEmail, testFirestoreConnection } from './lib/firebaseConfig';
+import { clearUserChatCache, pruneStaleLocalCaches, readCachedThreads } from './lib/chatCache';
 import { clearUserSessionCaches } from './lib/crypto';
 import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
 import { useBackHandler } from './hooks/useBackNavigation';
@@ -42,6 +54,7 @@ function AppInner() {
   const [emailVerified, setEmailVerified] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [hasExistingChats, setHasExistingChats] = useState<boolean | null>(null);
   const [activeView, setActiveView] = useState<AppView>('chats');
   const [blockedNotice, setBlockedNotice] = useState<string | null>(null);
 
@@ -97,6 +110,7 @@ function AppInner() {
         if (previousUid && previousUid !== user.uid) {
           clearUserSessionCaches(previousUid);
         }
+        pruneStaleLocalCaches(user.uid);
         try {
           localStorage.setItem(ACTIVE_UID_KEY, user.uid);
         } catch {
@@ -168,6 +182,21 @@ function AppInner() {
         userDocRef,
         async (docSnap) => {
           if (!docSnap.exists()) {
+            const isAdminAccount = isAdminEmail(firebaseUser.email);
+            if (!isAdminAccount) {
+              clearUserChatCache(uid);
+              clearUserSessionCaches(uid);
+              try {
+                localStorage.removeItem('nr_chats_active_uid');
+              } catch {
+                // Ignore storage error
+              }
+              setBlockedNotice('This account has been permanently deleted by Admin.');
+              setProfile(null);
+              await signOut(auth);
+              setProfileLoading(false);
+              return;
+            }
             setProfile(null);
             setProfileLoading(false);
             return;
@@ -216,6 +245,47 @@ function AppInner() {
     };
   }, [authReady, firebaseUser]);
 
+  // If profile.nrNumber is absent, check cached + live chats (limit 1) so returning users
+  // with existing chat history skip ClaimNumberScreen and go straight to Unified Chat History.
+  useEffect(() => {
+    if (!firebaseUser || !profile) {
+      setHasExistingChats(null);
+      return;
+    }
+    if (profile.nrNumber) {
+      setHasExistingChats(true);
+      return;
+    }
+    if (readCachedThreads(profile.uid).length > 0) {
+      setHasExistingChats(true);
+      return;
+    }
+
+    let cancelled = false;
+    setHasExistingChats(null);
+    getDocs(
+      query(
+        collection(db, 'chats'),
+        where('participantIds', 'array-contains', profile.uid),
+        limit(1)
+      )
+    )
+      .then((snap) => {
+        if (!cancelled) {
+          setHasExistingChats(!snap.empty);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHasExistingChats(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, profile]);
+
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
@@ -249,7 +319,7 @@ function AppInner() {
   // Boot / Loading splash
   if (!authReady || (firebaseUser && profileLoading)) {
     return (
-      <div className="min-h-screen w-full flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 gap-4">
+      <div className="min-h-screen min-h-dvh w-full max-w-full overflow-x-hidden flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 gap-4">
         <BrandLogo size="lg" />
         <div className="h-5 w-5 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
       </div>
@@ -290,8 +360,18 @@ function AppInner() {
     );
   }
 
-  // New user (or user whose number was released by Admin) -> Claim 10-Digit NR Number
-  if (!profile.nrNumber) {
+  // Show loading briefly only if checking whether a numberless account already has existing chats
+  if (!isAdmin && !profile.nrNumber && hasExistingChats === null) {
+    return (
+      <div className="min-h-screen min-h-dvh w-full max-w-full overflow-x-hidden flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 gap-4">
+        <BrandLogo size="lg" />
+        <div className="h-5 w-5 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
+      </div>
+    );
+  }
+
+  // Brand-new user with NO NR ID and 0 chats (live & cached) -> Claim 10-Digit NR Number once
+  if (!profile.nrNumber && !hasExistingChats) {
     return (
       <>
         <ClaimNumberScreen

@@ -12,14 +12,6 @@
 const BASE_APP_SALT = 'NR_CHATS_E2EE_AESGCM_256_V1_SALT::';
 const keyCache = new Map<string, CryptoKey>();
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
 function base64ToBytes(base64: string): Uint8Array {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -32,9 +24,6 @@ function base64ToBytes(base64: string): Uint8Array {
 export function getChatId(uid1: string, uid2: string): string {
   return [uid1.trim(), uid2.trim()].sort().join('_');
 }
-
-export const resolveChatId = getChatId;
-export const getCanonicalChatId = getChatId;
 
 export function isValidAuthUid(candidate: unknown): candidate is string {
   if (typeof candidate !== 'string') return false;
@@ -188,34 +177,6 @@ async function deriveConversationKey(
 
   keyCache.set(cacheKey, derivedKey);
   return derivedKey;
-}
-
-export interface EncryptedPayload {
-  ciphertext: string;
-  iv: string;
-}
-
-export async function encryptMessageText(
-  plaintext: string,
-  chatId: string,
-  participantIds: string[],
-  customPassphrase?: string
-): Promise<EncryptedPayload> {
-  const passphrase = customPassphrase ?? getSavedChatPassphrase(chatId);
-  const key = await deriveConversationKey(chatId, participantIds, passphrase);
-  const ivBytes = crypto.getRandomValues(new Uint8Array(12));
-  const encoded = new TextEncoder().encode(plaintext);
-
-  const encryptedBuffer = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: ivBytes },
-    key,
-    encoded
-  );
-
-  return {
-    ciphertext: bytesToBase64(new Uint8Array(encryptedBuffer)),
-    iv: bytesToBase64(ivBytes),
-  };
 }
 
 export async function decryptMessageText(

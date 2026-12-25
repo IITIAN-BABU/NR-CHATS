@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addDoc,
   arrayRemove,
@@ -7,6 +7,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -30,13 +31,16 @@ import {
   LockOpen,
   MessageSquarePlus,
   MoreVertical,
+  Phone,
   Search,
   Send,
   Settings,
   Shield,
+  Video,
 } from 'lucide-react';
 import { useBackHandler, useRootExitToast } from '../hooks/useBackNavigation';
 import { useIncomingMessageNotifier } from '../hooks/useIncomingMessageNotifier';
+import { useWebRTCCall } from '../hooks/useWebRTCCall';
 import {
   decryptMessageText,
   getChatId,
@@ -44,6 +48,7 @@ import {
   resolvePeerUid,
 } from '../lib/crypto';
 import { auth, db } from '../lib/firebaseConfig';
+import { readCachedThreads, writeCachedThreads } from '../lib/chatCache';
 import { getFriendlyFirestoreError, handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import {
   formatChatListTime,
@@ -80,14 +85,29 @@ import type {
   ViewportMode,
 } from '../types/chat';
 import { BrandLogo } from './BrandLogo';
-import { ChatLockModal, type ChatLockModalMode } from './ChatLockModal';
-import { ChatSecurityModal } from './ChatSecurityModal';
-import { NewChatModal } from './NewChatModal';
-import { ProfileSettingsModal } from './ProfileSettingsModal';
+import type { ChatLockModalMode } from './ChatLockModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TopNotificationBanner } from './TopNotificationBanner';
-import { ReportUserModal } from './ReportUserModal';
 import { ThemeToggle, ViewportSwitcher } from './ViewportControls';
+
+const ChatLockModal = lazy(() =>
+  import('./ChatLockModal').then((m) => ({ default: m.ChatLockModal }))
+);
+const ChatSecurityModal = lazy(() =>
+  import('./ChatSecurityModal').then((m) => ({ default: m.ChatSecurityModal }))
+);
+const NewChatModal = lazy(() =>
+  import('./NewChatModal').then((m) => ({ default: m.NewChatModal }))
+);
+const ProfileSettingsModal = lazy(() =>
+  import('./ProfileSettingsModal').then((m) => ({ default: m.ProfileSettingsModal }))
+);
+const ReportUserModal = lazy(() =>
+  import('./ReportUserModal').then((m) => ({ default: m.ReportUserModal }))
+);
+const CallOverlay = lazy(() =>
+  import('./CallOverlay').then((m) => ({ default: m.CallOverlay }))
+);
 
 interface ChatWorkspaceProps {
   profile: UserProfile;
@@ -105,50 +125,276 @@ interface ChatWorkspaceProps {
 interface MessageBubbleProps {
   msg: DecryptedMessageView;
   mine: boolean;
+  showTail?: boolean;
 }
 
-const MessageBubble = React.memo<MessageBubbleProps>(({ msg, mine }) => (
-  <div className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+const MessageBubble = React.memo<MessageBubbleProps>(({ msg, mine, showTail = true }) => (
+  <div className={`flex ${mine ? 'justify-end' : 'justify-start'} ${showTail ? 'mt-2' : 'mt-0.5'}`}>
     <div
-      className={`max-w-[82%] sm:max-w-[68%] rounded-2xl px-3.5 py-2 shadow-xs ${
+      className={`relative min-w-0 max-w-[84%] sm:max-w-[68%] px-3 py-1.5 shadow-[0_1px_1px_rgba(15,23,42,0.08)] ${
         mine
-          ? 'bg-emerald-600 text-white rounded-br-sm'
-          : 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-bl-sm border border-slate-200/60 dark:border-slate-700/60'
+          ? `bg-[#d9fdd3] dark:bg-[#005c4b] text-slate-900 dark:text-slate-100 rounded-xl ${
+              showTail ? 'rounded-tr-none' : ''
+            }`
+          : `bg-white dark:bg-[#202c33] text-slate-900 dark:text-slate-100 rounded-xl border border-slate-200/40 dark:border-slate-700/30 ${
+              showTail ? 'rounded-tl-none' : ''
+            }`
       }`}
     >
-      <p
-        className={`text-[14px] leading-relaxed whitespace-pre-wrap break-words ${
-          !msg.decryptedOk ? 'italic opacity-85 flex items-center gap-1.5' : ''
-        }`}
-      >
-        {!msg.decryptedOk && <Lock className="h-3.5 w-3.5 shrink-0" />}
-        <span>{msg.plaintext}</span>
-      </p>
-      <div
-        className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${
-          mine ? 'text-emerald-100/90' : 'text-slate-400 dark:text-slate-400'
-        }`}
-      >
-        <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
-        {mine &&
-          (msg.status === 'read' ? (
-            <span title="Read" className="inline-flex">
-              <CheckCheck className="h-3.5 w-3.5 text-sky-300" aria-label="Read" />
-            </span>
-          ) : msg.status === 'delivered' ? (
-            <span title="Delivered" className="inline-flex">
-              <CheckCheck className="h-3.5 w-3.5 text-slate-200" aria-label="Delivered" />
-            </span>
-          ) : (
-            <span title="Sent" className="inline-flex">
-              <Check className="h-3.5 w-3.5 text-emerald-100/65" aria-label="Sent" />
-            </span>
-          ))}
+      {showTail &&
+        (mine ? (
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 8 13"
+            className="pointer-events-none absolute -right-[7px] top-0 h-[13px] w-[8px] text-[#d9fdd3] dark:text-[#005c4b]"
+            fill="currentColor"
+          >
+            <path d="M5.188 1H0v11.193l6.467-8.625C7.526 2.156 6.958 1 5.188 1z" />
+          </svg>
+        ) : (
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 8 13"
+            className="pointer-events-none absolute -left-[7px] top-0 h-[13px] w-[8px] text-white dark:text-[#202c33]"
+            fill="currentColor"
+          >
+            <path d="M1.533 3.568L8 12.193V1H2.812C1.042 1 .474 2.156 1.533 3.568z" />
+          </svg>
+        ))}
+
+      <div className="text-[14.5px] leading-[1.4] whitespace-pre-wrap break-words">
+        {!msg.decryptedOk ? (
+          <span className="italic opacity-85 inline-flex items-center gap-1.5">
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            <span>{msg.plaintext}</span>
+          </span>
+        ) : (
+          <span>{msg.plaintext}</span>
+        )}
+        <span
+          className={`inline-flex items-center justify-end gap-1 float-right ml-2.5 mt-1.5 -mb-0.5 text-[10.5px] leading-none tabular-nums select-none ${
+            mine ? 'text-slate-600/85 dark:text-slate-300/80' : 'text-slate-500/85 dark:text-slate-400'
+          }`}
+        >
+          <span>{formatMessageTime(msg.createdAt) || 'Sending'}</span>
+          {mine &&
+            (msg.status === 'read' ? (
+              <span title="Read" className="inline-flex">
+                <CheckCheck className="h-3.5 w-3.5 text-[#53bdeb]" aria-label="Read" />
+              </span>
+            ) : msg.status === 'delivered' ? (
+              <span title="Delivered" className="inline-flex">
+                <CheckCheck
+                  className="h-3.5 w-3.5 text-slate-500/90 dark:text-slate-300/75"
+                  aria-label="Delivered"
+                />
+              </span>
+            ) : (
+              <span title="Sent" className="inline-flex">
+                <Check
+                  className="h-3.5 w-3.5 text-slate-500/80 dark:text-slate-300/70"
+                  aria-label="Sent"
+                />
+              </span>
+            ))}
+        </span>
       </div>
     </div>
   </div>
 ));
 MessageBubble.displayName = 'MessageBubble';
+
+interface ChatListRowProps {
+  thread: DecryptedChatThread;
+  currentUid: string;
+  active: boolean;
+  muted: boolean;
+  rowMenuOpen: boolean;
+  onOpen: (thread: DecryptedChatThread) => void;
+  onToggleMenu: (chatId: string | null) => void;
+  onToggleMute: (thread: DecryptedChatThread) => void;
+  onOpenLockModal: (mode: ChatLockModalMode, thread: DecryptedChatThread) => void;
+  onLongPressStart: (chatId: string) => void;
+  onLongPressCancel: () => void;
+}
+
+const ChatListRow = React.memo<ChatListRowProps>(
+  ({
+    thread,
+    currentUid,
+    active,
+    muted,
+    rowMenuOpen,
+    onOpen,
+    onToggleMenu,
+    onToggleMute,
+    onOpenLockModal,
+    onLongPressStart,
+    onLongPressCancel,
+  }) => {
+    const lastSentByMe = Boolean(
+      thread.lastMessageSenderId && thread.lastMessageSenderId === currentUid
+    );
+    const hasPreview = Boolean(thread.lastMessagePreview && thread.lastMessagePreview !== 'No messages yet');
+    return (
+      <div
+        className={`relative group ${
+          active
+            ? 'bg-emerald-50/90 dark:bg-emerald-950/40'
+            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+        } transition-colors`}
+        onTouchStart={() => onLongPressStart(thread.chatId)}
+        onTouchEnd={onLongPressCancel}
+        onTouchMove={onLongPressCancel}
+      >
+        <button
+          type="button"
+          onClick={() => onOpen(thread)}
+          className="w-full pl-3.5 pr-10 py-3 flex items-center gap-3 text-left"
+        >
+          <div
+            className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-sm font-bold shadow-2xs ${getAvatarTone(
+              thread.peerUid
+            )}`}
+          >
+            {getInitials(thread.peerName)}
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[14.5px] font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                <span className="truncate">{thread.peerName}</span>
+                {muted && (
+                  <BellOff
+                    className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
+                    aria-label="Muted chat"
+                  />
+                )}
+                {thread.isLocked && (
+                  <Lock
+                    className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                    aria-label="Locked chat"
+                  />
+                )}
+              </span>
+              <span
+                className={`text-[11px] shrink-0 tabular-nums ${
+                  thread.unreadCount > 0 && !thread.isLocked
+                    ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}
+              >
+                {formatChatListTime(thread.updatedAt ?? thread.lastMessageAt)}
+              </span>
+            </div>
+            {thread.peerNumber && (
+              <p className="text-[11px] font-mono tracking-tight text-slate-400 dark:text-slate-500 truncate">
+                {formatNrNumber(thread.peerNumber)}
+              </p>
+            )}
+            <div className="mt-0.5 flex items-center justify-between gap-2">
+              <p className="text-[13px] text-slate-500 dark:text-slate-400 truncate flex items-center gap-1">
+                {thread.isLocked ? (
+                  <span className="italic">Locked chat</span>
+                ) : thread.blockedByMe ? (
+                  <span className="text-rose-600 dark:text-rose-400">Blocked</span>
+                ) : (
+                  <>
+                    {lastSentByMe && hasPreview &&
+                      (thread.lastMessageStatus === 'read' ? (
+                        <CheckCheck
+                          className="h-3.5 w-3.5 text-[#53bdeb] shrink-0"
+                          aria-label="Read"
+                        />
+                      ) : thread.lastMessageStatus === 'delivered' ? (
+                        <CheckCheck
+                          className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
+                          aria-label="Delivered"
+                        />
+                      ) : (
+                        <Check
+                          className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
+                          aria-label="Sent"
+                        />
+                      ))}
+                    {!thread.lastMessageOk && <Lock className="h-3 w-3 shrink-0" />}
+                    <span className="truncate">{thread.lastMessagePreview}</span>
+                  </>
+                )}
+              </p>
+              {thread.unreadCount > 0 && !thread.isLocked && (
+                <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-emerald-600 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0">
+                  {thread.unreadCount}
+                </span>
+              )}
+            </div>
+          </div>
+        </button>
+
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleMenu(rowMenuOpen ? null : thread.chatId);
+        }}
+        aria-label={`Options for ${thread.peerName}`}
+        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200 transition-colors"
+      >
+        <MoreVertical className="h-4 w-4" />
+      </button>
+
+      {rowMenuOpen && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute right-3 top-12 z-30 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-xs font-medium"
+        >
+          <button
+            type="button"
+            onClick={() => onToggleMute(thread)}
+            className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            {muted ? (
+              <Bell className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <BellOff className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            <span>{muted ? 'Unmute Chat' : 'Mute Chat'}</span>
+          </button>
+          {!thread.isLocked ? (
+            <button
+              type="button"
+              onClick={() => onOpenLockModal('set', thread)}
+              className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Lock Chat</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenLockModal('change', thread)}
+                className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Change PIN / Password</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenLockModal('remove', thread)}
+                className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <LockOpen className="h-3.5 w-3.5" />
+                <span>Unlock / Remove Lock</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      </div>
+    );
+  }
+);
+ChatListRow.displayName = 'ChatListRow';
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   profile,
@@ -165,11 +411,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [threads, setThreads] = useState<DecryptedChatThread[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(true);
   const [threadsError, setThreadsError] = useState<{ code: string; message: string } | null>(null);
+  const [usingCachedThreads, setUsingCachedThreads] = useState(false);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [pendingThread, setPendingThread] = useState<DecryptedChatThread | null>(null);
   const [messages, setMessages] = useState<DecryptedMessageView[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const [emptyNrInput, setEmptyNrInput] = useState('');
   const [searchLookupBusy, setSearchLookupBusy] = useState(false);
   const [searchLookupError, setSearchLookupError] = useState<string | null>(null);
   const [draftText, setDraftText] = useState('');
@@ -374,6 +622,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     activeChatId
   );
 
+  // Isolated WebRTC voice/video calling scoped to 10-digit NR Virtual IDs
+  const webrtcCall = useWebRTCCall({
+    currentUid: profile.uid,
+    currentName: profile.displayName,
+    currentNrId: profile.nrNumber,
+    onNotice: showToast,
+  });
+
   // Close open dropdown menus when clicking outside
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -389,14 +645,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   // Real-time chat list listeners: query BOTH participantIds AND participants in parallel,
   // merge & deduplicate by chatId, and sort client-side with zero composite index required.
   useEffect(() => {
-    const uid = auth.currentUser?.uid || profile.uid;
-    if (!uid || !auth.currentUser?.uid) {
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
       setThreadsLoading(false);
       return;
     }
 
     let cancelled = false;
     let emitSeq = 0;
+    const cachedFallback = readCachedThreads(uid);
+    if (cachedFallback.length > 0) {
+      setThreads(cachedFallback);
+      setUsingCachedThreads(true);
+      setThreadsLoading(false);
+    }
+    const MAX_MEMORY_CACHE = 200;
 
     type ChatField = 'participantIds' | 'participants';
     const docsByQuery: Record<ChatField, Map<string, Partial<ChatThread>>> = {
@@ -420,6 +683,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       participants: null,
     };
     const decryptedPreviewCache = new Map<string, { text: string; ok: boolean; cipher: string }>();
+
+    const boundMapSize = <K, V>(map: Map<K, V>, max: number) => {
+      while (map.size > max) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    };
 
     const getMillisSafe = (ts?: { toMillis?: () => number } | null): number =>
       typeof ts?.toMillis === 'function' ? ts.toMillis() : 0;
@@ -468,6 +739,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               nrNumber: resolvedNr,
               checkedAt: now,
             });
+            boundMapSize(peerProfileCacheRef.current, MAX_MEMORY_CACHE);
             return { displayName: resolvedName, nrNumber: resolvedNr };
           }
           // Briefly missing during sync delay: keep row visible using fallback NR ID / name
@@ -505,6 +777,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 nrNumber: cleanFallbackNr,
                 checkedAt: now,
               });
+              boundMapSize(peerProfileCacheRef.current, MAX_MEMORY_CACHE);
               return { displayName: resolvedName, nrNumber: cleanFallbackNr };
             }
           }
@@ -520,16 +793,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     };
 
     const computeNextError = (mergedCount: number): { code: string; message: string } | null => {
-      if (queryErrors.participantIds && queryErrors.participants) {
-        return queryErrors.participantIds;
-      }
-      if (mergedCount === 0 && querySettled.participantIds && querySettled.participants) {
-        return queryErrors.participantIds || queryErrors.participants || null;
-      }
       if (queryErrors.participantIds) {
         return queryErrors.participantIds;
       }
       if (
+        mergedCount === 0 &&
+        querySettled.participantIds &&
+        querySettled.participants &&
         queryErrors.participants &&
         !queryErrors.participants.code.toLowerCase().includes('permission-denied')
       ) {
@@ -737,12 +1007,26 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       if (cancelled) return;
       const currentSeq = ++emitSeq;
       const { list, rawByChatId } = buildMergedThreads();
-      setThreads(list);
       const bothSettled = querySettled.participantIds && querySettled.participants;
+      const nextError = computeNextError(list.length);
+
+      // Persist last successful live list per UID so future permission-denied errors degrade gracefully
+      if (!queryErrors.participantIds && (list.length > 0 || (bothSettled && !nextError))) {
+        writeCachedThreads(uid, list);
+      }
+
+      if (list.length === 0 && nextError && cachedFallback.length > 0) {
+        setThreads(cachedFallback);
+        setUsingCachedThreads(true);
+      } else {
+        setThreads(list);
+        setUsingCachedThreads(false);
+      }
+
       if (list.length > 0 || bothSettled) {
         setThreadsLoading(false);
       }
-      setThreadsError(computeNextError(list.length));
+      setThreadsError(nextError);
 
       if (!enrichAsync || list.length === 0) return;
 
@@ -795,6 +1079,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     ok: res.ok,
                     cipher: raw.lastMessageCiphertext,
                   });
+                  boundMapSize(decryptedPreviewCache, MAX_MEMORY_CACHE);
                   patch.lastMessagePreview = res.text;
                   patch.lastMessageOk = res.ok;
                 }
@@ -823,7 +1108,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       if (cancelled) return;
       const chatsQuery = query(
         collection(db, 'chats'),
-        where(field, 'array-contains', uid)
+        where(field, 'array-contains', uid),
+        limit(100)
       );
       unsubs[field] = onSnapshot(
         chatsQuery,
@@ -858,6 +1144,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             }
           }
           querySettled[field] = true;
+          // Silently ignore permission-denied on secondary participants fallback query
+          if (field === 'participants' && rawCode.toLowerCase().includes('permission-denied')) {
+            queryErrors.participants = null;
+            emitMergedThreads(false);
+            return;
+          }
           queryErrors[field] = { code: rawCode, message: rawMessage };
           emitMergedThreads(false);
           if (field === 'participantIds') {
@@ -866,11 +1158,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               myUid: uid,
               peerUid: null,
             });
-          } else {
-            console.warn(
-              `[NR CHATS] Fallback participants query returned ${rawCode}:`,
-              rawMessage
-            );
           }
         }
       );
@@ -922,7 +1209,6 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
     let cancelled = false;
     setMessagesLoading(true);
-    const messagesPath = `chats/${activeChatId}/messages`;
     // Subscribe to the full thread ordered by createdAt asc with zero sender/status filters
     const q = query(collection(db, 'chats', activeChatId, 'messages'), orderBy('createdAt', 'asc'));
 
@@ -1391,29 +1677,53 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     verifyLivePeerStatus(activeThread, peerUid);
   }, [activeChatId, activeThread?.peerUid, activeThread?.peerNumber, profile.uid, verifyLivePeerStatus]);
 
-  const handleOpenThread = (thread: DecryptedChatThread) => {
-    setRowMenuChatId(null);
-    setShowHeaderMenu(false);
-    const peerUid = resolvePeerUid(profile.uid, thread, thread.chatId);
-    if (!peerUid) {
-      console.error('[NR CHATS] Cannot open thread without valid peer Auth UID:', thread);
-      showToast('Could not open this conversation. Missing recipient account ID.');
-      return;
+  const handleOpenThread = useCallback(
+    (thread: DecryptedChatThread) => {
+      setRowMenuChatId(null);
+      setShowHeaderMenu(false);
+      const peerUid = resolvePeerUid(profile.uid, thread, thread.chatId);
+      if (!peerUid) {
+        console.error('[NR CHATS] Cannot open thread without valid peer Auth UID:', thread);
+        showToast('Could not open this conversation. Missing recipient account ID.');
+        return;
+      }
+      const resolvedChatId = getChatId(profile.uid, peerUid);
+      const normalizedThread: DecryptedChatThread = {
+        ...thread,
+        chatId: resolvedChatId,
+        peerUid,
+        participantIds: [profile.uid, peerUid].sort(),
+      };
+      if (thread.isLocked && !unlockedChatIds.has(resolvedChatId)) {
+        setLockModalState({ mode: 'unlock', thread: normalizedThread, openAfterUnlock: true });
+        return;
+      }
+      setActiveChatId(resolvedChatId);
+      verifyLivePeerStatus(normalizedThread, peerUid);
+    },
+    [profile.uid, unlockedChatIds, showToast, verifyLivePeerStatus]
+  );
+
+  const handleOpenLockModalFromRow = useCallback(
+    (mode: ChatLockModalMode, thread: DecryptedChatThread) => {
+      setRowMenuChatId(null);
+      setLockModalState({ mode, thread });
+    },
+    []
+  );
+
+  const handleLongPressStart = useCallback((chatId: string) => {
+    longPressTimerRef.current = window.setTimeout(() => {
+      setRowMenuChatId(chatId);
+    }, 550);
+  }, []);
+
+  const handleLongPressCancel = useCallback(() => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
     }
-    const resolvedChatId = getChatId(profile.uid, peerUid);
-    const normalizedThread: DecryptedChatThread = {
-      ...thread,
-      chatId: resolvedChatId,
-      peerUid,
-      participantIds: [profile.uid, peerUid].sort(),
-    };
-    if (thread.isLocked && !unlockedChatIds.has(resolvedChatId)) {
-      setLockModalState({ mode: 'unlock', thread: normalizedThread, openAfterUnlock: true });
-      return;
-    }
-    setActiveChatId(resolvedChatId);
-    verifyLivePeerStatus(normalizedThread, peerUid);
-  };
+  }, []);
 
   const handleOpenChatById = useCallback(
     (targetChatId: string) => {
@@ -2048,22 +2358,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const sidebarVisibilityClass = isForcedMobile
     ? activeChatId
       ? 'hidden'
-      : 'flex w-full'
+      : 'flex w-full max-w-full min-w-0'
     : isForcedDesktop
-    ? 'flex w-[340px] lg:w-[380px] shrink-0'
+    ? 'flex w-[340px] lg:w-[380px] shrink-0 min-w-0'
     : activeChatId
-    ? 'hidden md:flex md:w-[340px] lg:w-[380px] shrink-0'
-    : 'flex w-full md:w-[340px] lg:w-[380px] shrink-0';
+    ? 'hidden md:flex md:w-[340px] lg:w-[380px] shrink-0 min-w-0'
+    : 'flex w-full max-w-full md:w-[340px] lg:w-[380px] shrink-0 min-w-0';
 
   const chatPaneVisibilityClass = isForcedMobile
     ? activeChatId
-      ? 'flex w-full flex-1'
+      ? 'flex w-full max-w-full flex-1 min-w-0 min-h-0'
       : 'hidden'
     : isForcedDesktop
-    ? 'flex flex-1 min-w-0'
+    ? 'flex flex-1 min-w-0 min-h-0 max-w-full'
     : activeChatId
-    ? 'flex flex-1 min-w-0'
-    : 'hidden md:flex flex-1 min-w-0';
+    ? 'flex flex-1 min-w-0 min-h-0 max-w-full'
+    : 'hidden md:flex flex-1 min-w-0 min-h-0 max-w-full';
 
   const conversationBlocked = Boolean(
     activeThread && (activeThread.blockedByMe || activeThread.blockedByPeer)
@@ -2072,7 +2382,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   return (
     <div
       ref={shellRef}
-      className="fixed inset-x-0 top-0 h-[100dvh] w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden"
+      className="fixed inset-x-0 top-0 h-screen h-dvh min-h-dvh w-full max-w-full bg-slate-200/70 dark:bg-slate-950 flex flex-col overflow-hidden overflow-x-hidden"
     >
       {isForcedMobile && (
         <div className="hidden sm:flex items-center justify-between gap-4 px-5 py-2.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
@@ -2085,19 +2395,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       )}
 
       <div
-        className={`flex-1 min-h-0 flex overflow-hidden mx-auto w-full ${
+        className={`flex-1 min-h-0 flex overflow-hidden overflow-x-hidden mx-auto w-full ${
           isForcedMobile
             ? 'max-w-[430px] sm:my-4 sm:rounded-[32px] sm:border sm:border-slate-300 dark:sm:border-slate-800 sm:shadow-2xl bg-white dark:bg-slate-900'
-            : 'bg-white dark:bg-slate-900'
+            : 'max-w-full bg-white dark:bg-slate-900'
         }`}
       >
         {/* LEFT SIDEBAR */}
         <aside
           className={`${sidebarVisibilityClass} flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 h-full min-h-0 overflow-hidden`}
         >
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div className="px-3 sm:px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 overflow-hidden">
             <BrandLogo size="sm" />
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
               {isAdmin && (
                 <button
                   type="button"
@@ -2154,12 +2464,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   NR Virtual ID · App-only
                 </p>
                 <p className="font-mono text-xs font-semibold tracking-wider tabular-nums text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <span>{formatNrNumber(profile.nrNumber)}</span>
-                  {copiedOwn ? (
-                    <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                  ) : (
-                    <Copy className="h-3 w-3 text-slate-400 group-hover:text-emerald-600 dark:group-hover:text-emerald-400" />
-                  )}
+                  <span>{profile.nrNumber ? formatNrNumber(profile.nrNumber) : 'Not assigned'}</span>
+                  {profile.nrNumber &&
+                    (copiedOwn ? (
+                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3 text-slate-400 group-hover:text-emerald-600 dark:group-hover:text-emerald-400" />
+                    ))}
                 </p>
               </div>
             </button>
@@ -2227,19 +2538,31 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   handleDirectNrStart(searchTerm);
                 }
               }}
-              className="relative"
+              className="relative flex items-center gap-1.5"
             >
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-              <input
-                type="search"
-                value={searchTerm}
-                onChange={(e) => {
-                  setSearchTerm(e.target.value);
-                  setSearchLookupError(null);
-                }}
-                placeholder="Search name or 10-Digit NR Virtual ID"
-                className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-9 pr-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-              />
+              <div className="relative flex-1 min-w-0">
+                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(e) => {
+                    setSearchTerm(e.target.value);
+                    setSearchLookupError(null);
+                  }}
+                  placeholder="Search or enter 10-digit NR ID"
+                  aria-label="Search chats or enter 10-digit NR Virtual ID"
+                  className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-9 pr-3 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                />
+              </div>
+              {searchCleanNr.length === 10 && (
+                <button
+                  type="submit"
+                  disabled={searchLookupBusy}
+                  className="shrink-0 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  {searchLookupBusy ? '...' : 'Start Chat'}
+                </button>
+              )}
             </form>
             {searchCleanNr.length === 10 && (
               <button
@@ -2269,24 +2592,31 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 {searchLookupError}
               </p>
             )}
-            {!isForcedMobile && (
-              <div className="hidden sm:flex items-center justify-between px-0.5">
-                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  Chats · {threads.length}
+            <div className="flex items-center justify-between px-0.5">
+              <span className="text-xs font-bold tracking-tight text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <span>Chats</span>
+                <span className="inline-flex items-center justify-center rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  {threads.length}
                 </span>
-                <ViewportSwitcher mode={viewportMode} onChange={onChangeViewport} compact />
-              </div>
-            )}
+              </span>
+              {!isForcedMobile && (
+                <div className="hidden sm:block">
+                  <ViewportSwitcher mode={viewportMode} onChange={onChangeViewport} compact />
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Chat Thread List */}
           <div className="flex-1 overflow-y-auto nr-scroll divide-y divide-slate-100 dark:divide-slate-800/60">
             {threadsError && filteredThreads.length > 0 && (
               <div
-                role="alert"
+                role="status"
                 className="mx-3.5 my-2 rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[11px] font-medium text-amber-800 dark:text-amber-200"
               >
-                Some chats could not load (<span className="font-mono">{threadsError.code}</span>).
+                {usingCachedThreads
+                  ? `Showing saved chats · live sync blocked (${threadsError.code}).`
+                  : `Some chats could not load (${threadsError.code}).`}
               </div>
             )}
             {threadsLoading ? (
@@ -2303,21 +2633,15 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               </div>
             ) : threadsError && filteredThreads.length === 0 && !searchTerm ? (
               <div
-                role="alert"
-                className="h-full flex flex-col items-center justify-center p-8 text-center"
+                role="status"
+                className="mx-3.5 my-3 rounded-xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-center"
               >
-                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400">
-                  <Shield className="h-5 w-5" />
-                </div>
-                <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-200">
-                  Could not load chat list
+                <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                  Live chat list unavailable (<span className="font-mono">{threadsError.code}</span>)
                 </p>
-                <p className="mt-1.5 inline-flex items-center rounded-md bg-amber-100/80 dark:bg-amber-950/70 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                  {threadsError.code}
-                </p>
-                <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 max-w-[260px]">
+                <p className="mt-1 text-[11px] text-amber-800/90 dark:text-amber-300/90">
                   {threadsError.code.toLowerCase().includes('permission-denied')
-                    ? 'Firestore rules blocked listing chats for this account. Update your published firestore.rules in Firebase Console (nr-chats-a53ff).'
+                    ? 'You can still open or message any contact by their 10-Digit NR Virtual ID.'
                     : threadsError.message}
                 </p>
                 <button
@@ -2330,197 +2654,67 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </button>
               </div>
             ) : filteredThreads.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center p-8 text-center">
-                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-400">
+              <div className="h-full flex flex-col items-center justify-center p-6 sm:p-8 text-center">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-900/60">
                   <MessageSquarePlus className="h-5 w-5" />
                 </div>
-                <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-200">
-                  {searchTerm ? 'No matching chats' : 'No conversations yet'}
+                <p className="mt-3 text-sm font-semibold text-slate-900 dark:text-white">
+                  {searchTerm ? 'No matching chats' : 'New Chat'}
                 </p>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-[240px]">
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 max-w-[260px]">
                   {searchTerm
-                    ? 'Try another name or 10-Digit NR Virtual ID.'
-                    : 'Start a private chat with another user’s 10-Digit NR Virtual ID (app-only ID).'}
+                    ? 'Enter a full 10-Digit NR Virtual ID above to open or start a chat right away.'
+                    : 'Enter a contact’s 10-Digit NR Virtual ID below to start your first private chat.'}
                 </p>
                 {!searchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setShowNewChat(true)}
-                    className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleDirectNrStart(emptyNrInput);
+                    }}
+                    className="mt-4 w-full max-w-[270px] space-y-2"
                   >
-                    Start First Chat
-                  </button>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={14}
+                      value={emptyNrInput}
+                      onChange={(e) => {
+                        setEmptyNrInput(e.target.value);
+                        setSearchLookupError(null);
+                      }}
+                      placeholder="10-Digit NR Virtual ID"
+                      aria-label="Enter 10-Digit NR Virtual ID to start a new chat"
+                      className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-center font-mono text-sm tracking-wider text-slate-900 dark:text-white placeholder:font-sans placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    />
+                    <button
+                      type="submit"
+                      disabled={searchLookupBusy}
+                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors"
+                    >
+                      <MessageSquarePlus className="h-3.5 w-3.5" />
+                      <span>{searchLookupBusy ? 'Opening...' : 'Start Chat'}</span>
+                    </button>
+                  </form>
                 )}
               </div>
             ) : (
-              filteredThreads.map((thread) => {
-                const active = thread.chatId === activeChatId;
-                const rowMenuOpen = rowMenuChatId === thread.chatId;
-                return (
-                  <div
-                    key={thread.chatId}
-                    className={`relative group ${
-                      active
-                        ? 'bg-emerald-50/90 dark:bg-emerald-950/40'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    } transition-colors`}
-                    onTouchStart={() => {
-                      longPressTimerRef.current = window.setTimeout(() => {
-                        setRowMenuChatId(thread.chatId);
-                      }, 550);
-                    }}
-                    onTouchEnd={() => {
-                      if (longPressTimerRef.current) {
-                        window.clearTimeout(longPressTimerRef.current);
-                      }
-                    }}
-                    onTouchMove={() => {
-                      if (longPressTimerRef.current) {
-                        window.clearTimeout(longPressTimerRef.current);
-                      }
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleOpenThread(thread)}
-                      className="w-full pl-4 pr-10 py-3.5 flex items-center gap-3 text-left"
-                    >
-                      <div
-                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-bold ${getAvatarTone(
-                          thread.peerUid
-                        )}`}
-                      >
-                        {getInitials(thread.peerName)}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <span className="text-sm font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
-                            <span className="truncate">{thread.peerName}</span>
-                            {mutedChats[thread.chatId] && (
-                              <BellOff
-                                className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500 shrink-0"
-                                aria-label="Muted chat"
-                              />
-                            )}
-                            {thread.isLocked && (
-                              <Lock
-                                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
-                                aria-label="Locked chat"
-                              />
-                            )}
-                          </span>
-                          <span
-                            className={`text-[11px] shrink-0 tabular-nums ${
-                              thread.unreadCount > 0 && !thread.isLocked
-                                ? 'font-semibold text-emerald-600 dark:text-emerald-400'
-                                : 'text-slate-400 dark:text-slate-500'
-                            }`}
-                          >
-                            {formatChatListTime(thread.updatedAt ?? thread.lastMessageAt)}
-                          </span>
-                        </div>
-                        {thread.peerNumber && (
-                          <p className="text-[11px] font-mono tracking-tight text-slate-400 dark:text-slate-500 truncate">
-                            {formatNrNumber(thread.peerNumber)}
-                          </p>
-                        )}
-                        <div className="mt-0.5 flex items-center justify-between gap-2">
-                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate flex items-center gap-1">
-                            {thread.isLocked ? (
-                              <span className="italic">Locked chat</span>
-                            ) : thread.blockedByMe ? (
-                              <span className="text-rose-600 dark:text-rose-400">Blocked</span>
-                            ) : (
-                              <>
-                                {!thread.lastMessageOk && <Lock className="h-3 w-3 shrink-0" />}
-                                <span className="truncate">{thread.lastMessagePreview}</span>
-                              </>
-                            )}
-                          </p>
-                          {thread.unreadCount > 0 && !thread.isLocked && (
-                            <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-emerald-600 px-1.5 text-[11px] font-bold text-white tabular-nums shrink-0">
-                              {thread.unreadCount}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-
-                    {/* Row quick menu trigger */}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setRowMenuChatId(rowMenuOpen ? null : thread.chatId);
-                      }}
-                      aria-label={`Options for ${thread.peerName}`}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200 transition-colors"
-                    >
-                      <MoreVertical className="h-4 w-4" />
-                    </button>
-
-                    {rowMenuOpen && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="absolute right-3 top-12 z-30 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1 text-xs font-medium"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleToggleMuteChat(thread)}
-                          className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        >
-                          {mutedChats[thread.chatId] ? (
-                            <Bell className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                          ) : (
-                            <BellOff className="h-3.5 w-3.5 text-slate-500" />
-                          )}
-                          <span>
-                            {mutedChats[thread.chatId] ? 'Unmute Chat' : 'Mute Chat'}
-                          </span>
-                        </button>
-                        {!thread.isLocked ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRowMenuChatId(null);
-                              setLockModalState({ mode: 'set', thread });
-                            }}
-                            className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                            <span>Lock Chat</span>
-                          </button>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRowMenuChatId(null);
-                                setLockModalState({ mode: 'change', thread });
-                              }}
-                              className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              <KeyRound className="h-3.5 w-3.5" />
-                              <span>Change PIN / Password</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRowMenuChatId(null);
-                                setLockModalState({ mode: 'remove', thread });
-                              }}
-                              className="w-full px-3.5 py-2 flex items-center gap-2 text-left text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              <LockOpen className="h-3.5 w-3.5" />
-                              <span>Unlock / Remove Lock</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
+              filteredThreads.map((thread) => (
+                <ChatListRow
+                  key={thread.chatId}
+                  thread={thread}
+                  currentUid={profile.uid}
+                  active={thread.chatId === activeChatId}
+                  muted={Boolean(mutedChats[thread.chatId])}
+                  rowMenuOpen={rowMenuChatId === thread.chatId}
+                  onOpen={handleOpenThread}
+                  onToggleMenu={setRowMenuChatId}
+                  onToggleMute={handleToggleMuteChat}
+                  onOpenLockModal={handleOpenLockModalFromRow}
+                  onLongPressStart={handleLongPressStart}
+                  onLongPressCancel={handleLongPressCancel}
+                />
+              ))
             )}
           </div>
         </aside>
@@ -2530,8 +2724,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           className={`${chatPaneVisibilityClass} flex-col h-full min-h-0 overflow-hidden nr-chat-canvas relative`}
         >
           {!activeThread ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
-              <div className="rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-sm p-10 max-w-md shadow-xs">
+            <div className="flex-1 flex flex-col items-center justify-center p-5 sm:p-10 text-center overflow-y-auto">
+              <div className="rounded-3xl border border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-sm p-6 sm:p-10 w-full max-w-md shadow-xs">
                 <div className="flex justify-center">
                   <BrandLogo size="lg" showWordmark={false} />
                 </div>
@@ -2608,24 +2802,34 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           ) : (
             <>
-              {/* Active Chat Header */}
-              <header className="px-4 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
-                <div className="flex items-center gap-3 min-w-0">
+              {/* Active Chat Header (sticky) */}
+              <header className="sticky top-0 z-10 px-3 sm:px-4 py-2.5 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2.5 shrink-0">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
                   <button
                     type="button"
                     onClick={requestChatBack}
                     aria-label="Back to chats"
                     title="Back to chat list"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
                   >
                     <ArrowLeft className="h-4 w-4" />
                   </button>
                   <div
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold ${getAvatarTone(
+                    className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold shadow-2xs ${getAvatarTone(
                       activeThread.peerUid
                     )}`}
                   >
                     {getInitials(activeThread.peerName)}
+                    {!(
+                      activeChatId &&
+                      (peerStatusByChatId[activeChatId]?.status === 'deleted' ||
+                        peerStatusByChatId[activeChatId]?.status === 'replaced')
+                    ) && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-900"
+                      />
+                    )}
                   </div>
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
@@ -2645,21 +2849,70 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       (peerStatusByChatId[activeChatId]?.status === 'deleted' ||
                         peerStatusByChatId[activeChatId]?.status === 'replaced')
                         ? 'This account no longer exists'
-                        : `ID: ${formatNrNumber(activeThread.peerNumber)} · App-only`}
+                        : `${formatNrNumber(activeThread.peerNumber)} · App-only`}
                     </p>
                   </div>
                 </div>
 
-                {/* Header Three-Dots Menu */}
-                <div ref={headerMenuRef} className="relative shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowHeaderMenu((prev) => !prev)}
-                    aria-label="Chat options"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
-                  >
-                    <MoreVertical className="h-4 w-4" />
-                  </button>
+                {/* Call actions + Header Three-Dots Menu */}
+                <div className="flex items-center gap-1 shrink-0">
+                  {(() => {
+                    const peerUnavailable = Boolean(
+                      conversationBlocked ||
+                        (activeChatId &&
+                          (peerStatusByChatId[activeChatId]?.status === 'deleted' ||
+                            peerStatusByChatId[activeChatId]?.status === 'replaced'))
+                    );
+                    const callDisabled = peerUnavailable || webrtcCall.phase !== 'idle';
+                    const startPeerCall = (type: 'audio' | 'video') => {
+                      const peerUid = resolvePeerUid(profile.uid, activeThread, activeThread.chatId);
+                      if (!peerUid) {
+                        showToast('Cannot call this contact right now.');
+                        return;
+                      }
+                      void webrtcCall.startCall(
+                        {
+                          peerUid,
+                          peerName: activeThread.peerName,
+                          peerNrId: activeThread.peerNumber,
+                        },
+                        type
+                      );
+                    };
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          disabled={callDisabled}
+                          onClick={() => startPeerCall('audio')}
+                          aria-label="Voice Call"
+                          title="Voice Call"
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        >
+                          <Phone className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={callDisabled}
+                          onClick={() => startPeerCall('video')}
+                          aria-label="Video Call"
+                          title="Video Call"
+                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        >
+                          <Video className="h-4 w-4" />
+                        </button>
+                      </>
+                    );
+                  })()}
+                  <div ref={headerMenuRef} className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowHeaderMenu((prev) => !prev)}
+                      aria-label="Chat options"
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors"
+                    >
+                      <MoreVertical className="h-4 w-4" />
+                    </button>
 
                   {showHeaderMenu && (
                     <div className="absolute right-0 top-11 z-40 w-56 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg py-1.5 text-xs font-medium">
@@ -2775,6 +3028,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       </button>
                     </div>
                   )}
+                  </div>
                 </div>
               </header>
 
@@ -2784,7 +3038,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 onScroll={handleFeedScroll}
                 className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain scroll-mb-2 nr-scroll px-3.5 sm:px-6 pt-4 pb-5 space-y-4"
               >
-                <div className="mx-auto max-w-md text-center rounded-xl bg-white/85 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 px-4 py-2 text-[11px] text-slate-600 dark:text-slate-400">
+                <div className="mx-auto w-full max-w-md text-center rounded-xl bg-white/85 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-800 px-4 py-2 text-[11px] text-slate-600 dark:text-slate-400">
                   Messages are encrypted with AES-GCM 256-bit in storage. Flagged accounts may be
                   reviewed by Admin moderation — set a custom passphrase in Security for
                   zero-knowledge privacy.
@@ -2800,19 +3054,23 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </div>
                 ) : (
                   messageGroups.map((group) => (
-                    <div key={group.label} className="space-y-2">
-                      <div className="flex justify-center my-2">
-                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 bg-white/90 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-800 px-3 py-0.5 rounded-md">
+                    <div key={group.label} className="space-y-0.5">
+                      <div className="flex justify-center my-3">
+                        <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-white/95 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-700/60 px-3 py-1 rounded-full shadow-[0_1px_2px_rgba(15,23,42,0.06)]">
                           {group.label}
                         </span>
                       </div>
-                      {group.items.map((msg) => (
-                        <MessageBubble
-                          key={msg.id}
-                          msg={msg}
-                          mine={msg.senderId === profile.uid}
-                        />
-                      ))}
+                      {group.items.map((msg, idx) => {
+                        const prevSender = idx > 0 ? group.items[idx - 1].senderId : null;
+                        return (
+                          <MessageBubble
+                            key={msg.id}
+                            msg={msg}
+                            mine={msg.senderId === profile.uid}
+                            showTail={prevSender !== msg.senderId}
+                          />
+                        );
+                      })}
                     </div>
                   ))
                 )}
@@ -2891,7 +3149,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               ) : (
                 <form
                   onSubmit={handleSendMessage}
-                  className="shrink-0 w-full px-3 sm:px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-end gap-2"
+                  className="sticky bottom-0 z-10 shrink-0 w-full px-2.5 sm:px-4 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] bg-[#f0f2f5] dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 flex items-end gap-2"
                 >
                   <textarea
                     ref={inputRef}
@@ -2916,8 +3174,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                         scrollToLatestMessage('auto');
                       }, 120);
                     }}
-                    placeholder="Message"
-                    className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-2xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    placeholder="Type a message"
+                    className="flex-1 min-w-0 max-h-[120px] resize-none overflow-y-auto rounded-3xl border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 px-4 py-2.5 text-base leading-snug text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 shadow-2xs"
                   />
                   <button
                     type="submit"
@@ -2925,7 +3183,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     disabled={!draftText.trim()}
                     aria-label="Send message"
                     data-sending={sendingCount > 0 ? 'true' : undefined}
-                    className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                    className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed transition-all shadow-xs"
                   >
                     <Send className="h-4 w-4" />
                   </button>
@@ -2948,83 +3206,114 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none absolute bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.25rem))] left-4 right-4 sm:left-auto sm:right-5 sm:bottom-5 sm:max-w-sm z-50 rounded-xl bg-slate-900/95 dark:bg-slate-100/95 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-medium shadow-lg text-center sm:text-left"
+          className="pointer-events-none absolute bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.25rem))] left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-5 sm:bottom-5 w-[calc(100%-2rem)] max-w-md sm:w-auto sm:max-w-sm z-50 rounded-xl bg-slate-900/95 dark:bg-slate-100/95 text-white dark:text-slate-900 px-4 py-2.5 text-xs font-medium shadow-lg text-center sm:text-left break-words"
         >
           {toast}
         </div>
       )}
 
-      {/* Modals */}
-      <NewChatModal
-        isOpen={showNewChat}
-        currentUser={profile}
-        onClose={() => setShowNewChat(false)}
-        onStartChat={handleStartChatWithPeer}
-      />
+      {/* Lazy-loaded Modals (mounted only when open) */}
+      <Suspense fallback={null}>
+        {showNewChat && (
+          <NewChatModal
+            isOpen={true}
+            currentUser={profile}
+            onClose={() => setShowNewChat(false)}
+            onStartChat={handleStartChatWithPeer}
+          />
+        )}
 
-      <ProfileSettingsModal
-        isOpen={showSettings}
-        profile={profile}
-        threads={threads}
-        emailVerified={emailVerified}
-        theme={theme}
-        viewportMode={viewportMode}
-        isAdmin={isAdmin}
-        notificationEnabled={notificationEnabled}
-        notificationNotice={notificationNotice}
-        onToggleNotifications={handleToggleNotifications}
-        onClose={() => setShowSettings(false)}
-        onToggleTheme={onToggleTheme}
-        onChangeViewport={onChangeViewport}
-        onRefreshAuth={onRefreshAuth}
-        onSignOut={onSignOut}
-        onOpenAdmin={onOpenAdmin}
-      />
+        {showSettings && (
+          <ProfileSettingsModal
+            isOpen={true}
+            profile={profile}
+            threads={threads}
+            emailVerified={emailVerified}
+            theme={theme}
+            viewportMode={viewportMode}
+            isAdmin={isAdmin}
+            notificationEnabled={notificationEnabled}
+            notificationNotice={notificationNotice}
+            onToggleNotifications={handleToggleNotifications}
+            onClose={() => setShowSettings(false)}
+            onToggleTheme={onToggleTheme}
+            onChangeViewport={onChangeViewport}
+            onRefreshAuth={onRefreshAuth}
+            onSignOut={onSignOut}
+            onOpenAdmin={onOpenAdmin}
+          />
+        )}
 
-      <ChatSecurityModal
-        isOpen={showSecurity}
-        thread={activeThread}
-        onClose={() => setShowSecurity(false)}
-        onPassphraseUpdated={() => setCryptoRevision((r) => r + 1)}
-      />
+        {showSecurity && (
+          <ChatSecurityModal
+            isOpen={true}
+            thread={activeThread}
+            onClose={() => setShowSecurity(false)}
+            onPassphraseUpdated={() => setCryptoRevision((r) => r + 1)}
+          />
+        )}
 
-      <ReportUserModal
-        isOpen={showReport}
-        reporter={profile}
-        thread={activeThread}
-        onClose={() => setShowReport(false)}
-        onSubmitted={() => showToast('Report submitted to Admin Panel.')}
-      />
+        {showReport && (
+          <ReportUserModal
+            isOpen={true}
+            reporter={profile}
+            thread={activeThread}
+            onClose={() => setShowReport(false)}
+            onSubmitted={() => showToast('Report submitted to Admin Panel.')}
+          />
+        )}
 
-      {lockModalState && (
-        <ChatLockModal
-          isOpen={true}
-          mode={lockModalState.mode}
-          peerName={lockModalState.thread.peerName}
-          existingLock={lockedChatsMap[lockModalState.thread.chatId] ?? null}
-          onClose={() => setLockModalState(null)}
-          onUnlocked={() => {
-            const safePeerUid = resolvePeerUid(
-              profile.uid,
-              lockModalState.thread,
-              lockModalState.thread.chatId
-            );
-            const targetId = safePeerUid
-              ? getChatId(profile.uid, safePeerUid)
-              : lockModalState.thread.chatId;
-            setUnlockedChatIds((prev) => {
-              const next = new Set(prev);
-              next.add(targetId);
-              return next;
-            });
-            if (lockModalState.openAfterUnlock) {
-              setActiveChatId(targetId);
-            }
-          }}
-          onSaveLock={(entry) => handleSaveChatLock(lockModalState.thread.chatId, entry)}
-          onRemoveLock={() => handleRemoveChatLock(lockModalState.thread.chatId)}
-        />
-      )}
+        {lockModalState && (
+          <ChatLockModal
+            isOpen={true}
+            mode={lockModalState.mode}
+            peerName={lockModalState.thread.peerName}
+            existingLock={lockedChatsMap[lockModalState.thread.chatId] ?? null}
+            onClose={() => setLockModalState(null)}
+            onUnlocked={() => {
+              const safePeerUid = resolvePeerUid(
+                profile.uid,
+                lockModalState.thread,
+                lockModalState.thread.chatId
+              );
+              const targetId = safePeerUid
+                ? getChatId(profile.uid, safePeerUid)
+                : lockModalState.thread.chatId;
+              setUnlockedChatIds((prev) => {
+                const next = new Set(prev);
+                next.add(targetId);
+                return next;
+              });
+              if (lockModalState.openAfterUnlock) {
+                setActiveChatId(targetId);
+              }
+            }}
+            onSaveLock={(entry) => handleSaveChatLock(lockModalState.thread.chatId, entry)}
+            onRemoveLock={() => handleRemoveChatLock(lockModalState.thread.chatId)}
+          />
+        )}
+
+        {webrtcCall.phase !== 'idle' && (
+          <CallOverlay
+            phase={webrtcCall.phase}
+            activeCall={webrtcCall.activeCall}
+            incomingCall={webrtcCall.incomingCall}
+            localStream={webrtcCall.localStream}
+            remoteStream={webrtcCall.remoteStream}
+            isMuted={webrtcCall.isMuted}
+            isCameraOff={webrtcCall.isCameraOff}
+            isSpeakerOn={webrtcCall.isSpeakerOn}
+            callDurationSec={webrtcCall.callDurationSec}
+            connectionState={webrtcCall.connectionState}
+            onAccept={() => void webrtcCall.acceptIncomingCall()}
+            onDecline={() => void webrtcCall.declineIncomingCall()}
+            onEnd={() => void webrtcCall.endCall()}
+            onToggleMute={webrtcCall.toggleMute}
+            onToggleCamera={webrtcCall.toggleCamera}
+            onToggleSpeaker={webrtcCall.toggleSpeaker}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };

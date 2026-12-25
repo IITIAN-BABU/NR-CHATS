@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { sendEmailVerification } from 'firebase/auth';
 import {
+  addDoc,
   collection,
   deleteDoc,
   doc,
+  type DocumentReference,
   getCountFromServer,
   getDoc,
   getDocs,
@@ -42,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackNavigation';
+import { purgeDeletedEntityFromAllCaches } from '../lib/chatCache';
 import { decryptMessageText } from '../lib/crypto';
 import { ADMIN_EMAIL, auth, db, isAdminEmail } from '../lib/firebaseConfig';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
@@ -77,7 +80,7 @@ interface AdminDashboardProps {
 }
 
 type StatusFilter = 'all' | 'active' | 'banned_deleted';
-type AdminTab = 'users' | 'moderation';
+type AdminTab = 'users' | 'moderation' | 'chats';
 
 function getUserAccountStatus(u: UserProfile): UserAccountStatus {
   if (u.status === 'deleted' || u.isDeleted === true) return 'deleted';
@@ -117,9 +120,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
-    type: 'block' | 'soft-delete' | 'restore' | 'release' | 'delete';
+    type: 'block' | 'restore' | 'release' | 'delete';
     user: UserProfile;
   } | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [clearRelatedOnDelete, setClearRelatedOnDelete] = useState(true);
   const [dismissedReportIds, setDismissedReportIds] = useState<string[]>(() => {
     try {
@@ -155,6 +159,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [auditMessagesLoading, setAuditMessagesLoading] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
 
+  // All Chat History tab state (Admin only, limit(50) for read-cost safety)
+  const [allChats, setAllChats] = useState<ChatThread[]>([]);
+  const [allChatsLoading, setAllChatsLoading] = useState(false);
+  const [allChatsError, setAllChatsError] = useState<string | null>(null);
+  const [allChatsSearch, setAllChatsSearch] = useState('');
+  const [selectedAdminChat, setSelectedAdminChat] = useState<ChatThread | null>(null);
+  const [adminChatMessages, setAdminChatMessages] = useState<AuditMessageView[]>([]);
+  const [adminChatMessagesLoading, setAdminChatMessagesLoading] = useState(false);
+  const [adminChatMessagesError, setAdminChatMessagesError] = useState<string | null>(null);
+
   const closeManageIdModal = useCallback(() => {
     setManageIdUser(null);
     setManageIdError(null);
@@ -174,10 +188,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     activeTab === 'moderation',
     () => setActiveTab('users')
   );
+  const { requestBack: requestChatsTabBack } = useBackHandler(
+    'admin-chats-tab',
+    activeTab === 'chats',
+    () => {
+      setSelectedAdminChat(null);
+      setAdminChatMessages([]);
+      setAdminChatMessagesError(null);
+      setActiveTab('users');
+    }
+  );
+  const { requestBack: requestAdminChatPreviewBack } = useBackHandler(
+    'admin-chats-preview',
+    activeTab === 'chats' && Boolean(selectedAdminChat),
+    () => {
+      setSelectedAdminChat(null);
+      setAdminChatMessages([]);
+      setAdminChatMessagesError(null);
+    }
+  );
   const { requestBack: requestConfirmBack } = useBackHandler(
     'admin-confirm',
     Boolean(confirmAction),
-    () => setConfirmAction(null)
+    () => {
+      setConfirmAction(null);
+      setDeleteConfirmText('');
+    }
   );
   const { requestBack: requestManageIdBack } = useBackHandler(
     'admin-manage-id',
@@ -200,7 +236,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   const handleHeaderBack = () => {
-    if (activeTab === 'moderation') {
+    if (activeTab === 'chats' && selectedAdminChat) {
+      requestAdminChatPreviewBack();
+    } else if (activeTab === 'chats') {
+      requestChatsTabBack();
+    } else if (activeTab === 'moderation') {
       requestModerationBack();
     } else {
       onOpenChats();
@@ -266,6 +306,173 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setRefreshing(false);
       }
     }, []);
+
+  // Live listener for Admin "All Chat History" tab (strictly limit(50) for read-cost safety)
+  useEffect(() => {
+    if (activeTab !== 'chats') {
+      setSelectedAdminChat(null);
+      setAdminChatMessages([]);
+      setAdminChatMessagesError(null);
+      return;
+    }
+
+    let cancelled = false;
+    let activeUnsub: (() => void) | null = null;
+    setAllChatsLoading(true);
+    setAllChatsError(null);
+
+    const sortThreads = (list: ChatThread[]) => {
+      list.sort((a, b) => {
+        const bMs = b.updatedAt?.toMillis?.() ?? b.lastMessageAt?.toMillis?.() ?? 0;
+        const aMs = a.updatedAt?.toMillis?.() ?? a.lastMessageAt?.toMillis?.() ?? 0;
+        return bMs - aMs;
+      });
+      return list;
+    };
+
+    const attachChatsListener = (useOrderedQuery: boolean) => {
+      const q = useOrderedQuery
+        ? query(collection(db, 'chats'), orderBy('updatedAt', 'desc'), limit(50))
+        : query(collection(db, 'chats'), limit(50));
+
+      activeUnsub = onSnapshot(
+        q,
+        (snapshot) => {
+          if (cancelled) return;
+          const rows = snapshot.docs.map((d) => {
+            const data = d.data() as Partial<ChatThread>;
+            return {
+              ...data,
+              chatId: data.chatId || d.id,
+              participantIds: Array.isArray(data.participantIds)
+                ? data.participantIds
+                : Array.isArray(data.participants)
+                ? data.participants
+                : [],
+              participantNames: data.participantNames || {},
+              participantNumbers: data.participantNumbers || {},
+            } as ChatThread;
+          });
+          setAllChats(sortThreads(rows));
+          setAllChatsLoading(false);
+        },
+        (err) => {
+          if (cancelled) return;
+          const code = (err as { code?: string })?.code || '';
+          if (useOrderedQuery && code === 'failed-precondition') {
+            if (activeUnsub) activeUnsub();
+            attachChatsListener(false);
+            return;
+          }
+          const friendly = handleFirestoreError(err, OperationType.LIST, 'chats');
+          setAllChatsError(friendly);
+          setAllChatsLoading(false);
+        }
+      );
+    };
+
+    attachChatsListener(true);
+
+    return () => {
+      cancelled = true;
+      if (activeUnsub) activeUnsub();
+    };
+  }, [activeTab]);
+
+  // Live read-only message preview listener for the selected chat in "All Chat History"
+  useEffect(() => {
+    if (activeTab !== 'chats' || !selectedAdminChat) {
+      setAdminChatMessages([]);
+      setAdminChatMessagesLoading(false);
+      setAdminChatMessagesError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const thread = selectedAdminChat;
+    const targetChatId = thread.chatId;
+    setAdminChatMessagesLoading(true);
+    setAdminChatMessagesError(null);
+
+    const messagesQuery = query(
+      collection(db, 'chats', targetChatId, 'messages'),
+      orderBy('createdAt', 'asc'),
+      limit(100)
+    );
+
+    const unsubMessages = onSnapshot(
+      messagesQuery,
+      (snapshot) => {
+        if (cancelled) return;
+        const raw = snapshot.docs.map((d) => {
+          const data = d.data() as EncryptedMessage;
+          return { ...data, id: data.id || d.id };
+        });
+
+        void Promise.all(
+          raw.map(async (m) => {
+            if ((!m.ciphertext || !m.iv) && typeof m.text === 'string') {
+              return {
+                ...m,
+                plaintext: m.text,
+                decryptedOk: true,
+              } satisfies AuditMessageView;
+            }
+            const res = await decryptMessageText(
+              m.ciphertext || '',
+              m.iv || '',
+              m.chatId || targetChatId,
+              thread.participantIds,
+              ''
+            );
+            return {
+              ...m,
+              plaintext: res.ok
+                ? res.text
+                : 'Protected by custom passphrase — unreadable even to Admin',
+              decryptedOk: res.ok,
+            } satisfies AuditMessageView;
+          })
+        ).then((decoded) => {
+          if (cancelled) return;
+          setAdminChatMessages(decoded);
+          setAdminChatMessagesLoading(false);
+        });
+      },
+      (err) => {
+        if (cancelled) return;
+        const friendly = handleFirestoreError(
+          err,
+          OperationType.LIST,
+          `chats/${targetChatId}/messages`
+        );
+        setAdminChatMessagesError(friendly);
+        setAdminChatMessagesLoading(false);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubMessages();
+    };
+  }, [activeTab, selectedAdminChat]);
+
+  const filteredAllChats = useMemo(() => {
+    const q = allChatsSearch.trim().toLowerCase();
+    const digitsQuery = normalizeNrNumber(allChatsSearch);
+    if (!q) return allChats;
+    return allChats.filter((thread) => {
+      const numbers = Object.values(thread.participantNumbers || {});
+      const names = Object.values(thread.participantNames || {});
+      if (digitsQuery && numbers.some((n) => normalizeNrNumber(n).includes(digitsQuery))) {
+        return true;
+      }
+      if (names.some((name) => name.toLowerCase().includes(q))) {
+        return true;
+      }
+      return thread.chatId.toLowerCase().includes(q);
+    });
+  }, [allChats, allChatsSearch]);
 
   // Live Firestore listeners so deletions, bans, Virtual ID changes, and reports sync immediately
   useEffect(() => {
@@ -467,77 +674,130 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return { deletedCount, dismissedCount: toDismissLocally.length };
   };
 
+  const commitDeletesInChunks = async (
+    refs: DocumentReference[],
+    maxBatchSize = 450
+  ): Promise<void> => {
+    for (let i = 0; i < refs.length; i += maxBatchSize) {
+      const chunk = refs.slice(i, i + maxBatchSize);
+      const batch = writeBatch(db);
+      chunk.forEach((ref) => batch.delete(ref));
+      await batch.commit();
+    }
+  };
+
   const handleDeleteUser = async (target: UserProfile, clearRelated: boolean) => {
     if (target.uid === currentUser.uid || isAdminEmail(target.email)) {
       setNotice({ text: 'The primary Admin account cannot be deleted.', tone: 'error' });
       setConfirmAction(null);
+      setDeleteConfirmText('');
       return;
     }
 
     setBusyId(target.uid);
     setConfirmAction(null);
+    setDeleteConfirmText('');
     setNotice(null);
     try {
       const previousNumber = target.nrNumber;
-      let deletedNumberDoc = false;
-      const batch = writeBatch(db);
-      batch.delete(doc(db, 'users', target.uid));
+      const deletedChatIdSet = new Set<string>();
+      const chatRefMap = new Map<string, DocumentReference>();
 
-      // Only delete numbers/{nrNumber} if it still exists and belongs to this UID
-      if (previousNumber) {
-        try {
-          const numRef = doc(db, 'numbers', previousNumber);
-          const numSnap = await getDoc(numRef);
-          if (numSnap.exists() && numSnap.data()?.ownerUid === target.uid) {
-            batch.delete(numRef);
-            deletedNumberDoc = true;
-          }
-        } catch (numCheckErr) {
-          console.warn(
-            '[NR CHATS] Could not verify Virtual ID ownership before permanent delete:',
-            numCheckErr
-          );
-        }
-      }
+      // 1. Find ALL chats where participantIds (or legacy participants) contains target.uid
+      const primaryChatsSnap = await getDocs(
+        query(collection(db, 'chats'), where('participantIds', 'array-contains', target.uid))
+      );
+      primaryChatsSnap.docs.forEach((d) => {
+        deletedChatIdSet.add(d.id);
+        chatRefMap.set(d.id, d.ref);
+      });
 
-      await batch.commit();
-
-      // Wipe stale parent chats/{chatId} documents belonging to the deleted user (messages remain immutable)
-      let deletedChatsCount = 0;
       try {
-        const userChatsSnap = await getDocs(
-          query(collection(db, 'chats'), where('participantIds', 'array-contains', target.uid))
+        const legacyChatsSnap = await getDocs(
+          query(collection(db, 'chats'), where('participants', 'array-contains', target.uid))
         );
-        if (!userChatsSnap.empty) {
-          const chatDocs = userChatsSnap.docs;
-          for (let i = 0; i < chatDocs.length; i += 400) {
-            const chatBatch = writeBatch(db);
-            chatDocs.slice(i, i + 400).forEach((d) => chatBatch.delete(d.ref));
-            await chatBatch.commit();
-          }
-          deletedChatsCount = chatDocs.length;
-        }
-      } catch (chatCleanupErr) {
-        console.warn(
-          '[NR CHATS] Skipping chat doc cleanup (check published Firestore rules for chats delete):',
-          chatCleanupErr
-        );
+        legacyChatsSnap.docs.forEach((d) => {
+          deletedChatIdSet.add(d.id);
+          chatRefMap.set(d.id, d.ref);
+        });
+      } catch {
+        // Ignore legacy fallback query errors
       }
 
-      // Immediately remove from React state before/alongside the live onSnapshot update
+      const deletedChatIds = Array.from(deletedChatIdSet);
+      const chatRefs = Array.from(chatRefMap.values());
+
+      // 2. Cascade hard-delete EVERY message in chats/{chatId}/messages (batches of max 450 ops)
+      const messageRefs: DocumentReference[] = [];
+      for (const chatId of deletedChatIds) {
+        const messagesSnap = await getDocs(collection(db, 'chats', chatId, 'messages'));
+        messagesSnap.docs.forEach((m) => messageRefs.push(m.ref));
+      }
+
+      if (messageRefs.length > 0) {
+        await commitDeletesInChunks(messageRefs, 450);
+      }
+
+      // 3. Permanently delete every parent chats/{chatId} document (batches of max 450 ops)
+      if (chatRefs.length > 0) {
+        await commitDeletesInChunks(chatRefs, 450);
+      }
+
+      // 4. Delete numbers/{nrNumber} lock (if it exists and belongs to target.uid) and users/{uid}
+      const profileAndNumberRefs: DocumentReference[] = [doc(db, 'users', target.uid)];
+      let deletedNumberDoc = false;
+
+      if (previousNumber) {
+        const numRef = doc(db, 'numbers', previousNumber);
+        const numSnap = await getDoc(numRef);
+        if (numSnap.exists() && numSnap.data()?.ownerUid === target.uid) {
+          profileAndNumberRefs.unshift(numRef);
+          deletedNumberDoc = true;
+        }
+      }
+
+      await commitDeletesInChunks(profileAndNumberRefs, 450);
+
+      // 5. Purge any cached entries referencing target.uid or deleted chatIds from localStorage
+      purgeDeletedEntityFromAllCaches(target.uid, deletedChatIds);
+
+      // 6. Write minimal non-recoverable admin log entry (NO message content)
+      try {
+        await addDoc(collection(db, 'adminLogs'), {
+          action: 'PERMANENT_DELETE',
+          targetUid: target.uid,
+          deletedBy: currentUser.email,
+          deletedAt: serverTimestamp(),
+          deletedChatsCount: chatRefs.length,
+          deletedMessagesCount: messageRefs.length,
+        });
+      } catch (logErr) {
+        console.warn('[NR CHATS] Could not write adminLogs entry:', logErr);
+      }
+
+      // 7. Immediately reflect purge in Admin UI state
       setUsers((prev) => prev.filter((u) => u.uid !== target.uid));
+      setAllChats((prev) => prev.filter((c) => !deletedChatIdSet.has(c.chatId)));
+      if (selectedAdminChat && deletedChatIdSet.has(selectedAdminChat.chatId)) {
+        setSelectedAdminChat(null);
+        setAdminChatMessages([]);
+      }
       if (deletedNumberDoc) {
         setClaimedNumbersCount((c) => Math.max(0, c - 1));
+      }
+      if (chatRefs.length > 0) {
+        setChatThreadsCount((c) => Math.max(0, c - chatRefs.length));
       }
       if (manageIdUser?.uid === target.uid) {
         closeManageIdModal();
       }
+      if (auditTarget?.uid === target.uid) {
+        closeAuditModal();
+      }
 
       let clearedText = '';
-      if (deletedChatsCount > 0) {
-        clearedText += ` and removed ${deletedChatsCount} chat ${
-          deletedChatsCount === 1 ? 'thread' : 'threads'
-        }`;
+      if (chatRefs.length > 0 || messageRefs.length > 0) {
+        clearedText += `, ${chatRefs.length} chat${chatRefs.length === 1 ? '' : 's'}, and ${messageRefs.length} message${messageRefs.length === 1 ? '' : 's'}`;
       }
       if (clearRelated) {
         const relatedReports = reports.filter(
@@ -549,23 +809,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             relatedReports.length === 1 ? '' : 's'
           }`;
         }
-        if (auditTarget?.uid === target.uid) {
-          closeAuditModal();
-        }
       }
 
       setNotice({
-        text: `Permanently deleted ${target.displayName}'s profile${
+        text: `Permanently purged ${target.displayName}'s profile${
           deletedNumberDoc
-            ? ` and reclaimed Virtual ID ${formatNrNumber(previousNumber)}`
+            ? `, Virtual ID ${formatNrNumber(previousNumber)}`
             : ''
-        }${clearedText}. Immutable chat messages remain untouched.`,
-        note: 'To also remove the email/password login itself, delete it in Firebase Console → Authentication → Users.',
+        }${clearedText}. No recovery backup was kept.`,
+        note: 'If the Firebase Auth login credential itself should also be removed, delete it in Firebase Console → Authentication → Users.',
         tone: 'success',
       });
     } catch (err) {
+      const code = (err as { code?: string })?.code || '';
       const friendly = handleFirestoreError(err, OperationType.DELETE, `users/${target.uid}`);
-      setNotice({ text: friendly, tone: 'error' });
+      setNotice({
+        text:
+          code === 'permission-denied'
+            ? `${friendly} Make sure the updated firestore.rules (allowing Admin delete on chats/{chatId}/messages and adminLogs) are published in Firebase Console.`
+            : friendly,
+        tone: 'error',
+      });
     } finally {
       setBusyId(null);
     }
@@ -917,15 +1181,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const bannedOrDeletedCount = bannedCount + deletedCount;
 
   return (
-    <div className="min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+    <div className="min-h-screen min-h-dvh w-full max-w-full overflow-x-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       <header className="sticky top-0 z-20 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
         <div className="max-w-7xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={handleHeaderBack}
-              aria-label={activeTab === 'moderation' ? 'Back to Users' : 'Back to Chats'}
-              title={activeTab === 'moderation' ? 'Back to Users' : 'Back to Chats'}
+              aria-label={
+                activeTab === 'chats' && selectedAdminChat
+                  ? 'Back to All Chat History'
+                  : activeTab === 'moderation' || activeTab === 'chats'
+                  ? 'Back to Users'
+                  : 'Back to Chats'
+              }
+              title={
+                activeTab === 'chats' && selectedAdminChat
+                  ? 'Back to All Chat History'
+                  : activeTab === 'moderation' || activeTab === 'chats'
+                  ? 'Back to Users'
+                  : 'Back to Chats'
+              }
               className="inline-flex h-9 w-9 -ml-1 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white transition-colors shrink-0"
             >
               <ArrowLeft className="h-4 w-4" />
@@ -935,7 +1211,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               /
             </span>
             <span className="hidden sm:inline text-sm font-medium text-slate-600 dark:text-slate-300 truncate">
-              {activeTab === 'moderation' ? 'Admin Console · Moderation' : 'Admin Console'}
+              {activeTab === 'moderation'
+                ? 'Admin Console · Moderation'
+                : activeTab === 'chats'
+                ? 'Admin Console · All Chat History'
+                : 'Admin Console'}
             </span>
           </div>
 
@@ -1092,8 +1372,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {/* Section Tabs: Users | Moderation / Reports */}
-            <div className="inline-flex items-center gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
+            {/* Section Tabs: Users | Moderation / Reports | All Chat History */}
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 p-1">
               <button
                 type="button"
                 onClick={() => setActiveTab('users')}
@@ -1117,6 +1397,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 <Flag className="h-3.5 w-3.5" />
                 <span>Moderation / Reports · {openReportsCount}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('chats')}
+                className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+                  activeTab === 'chats'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>All Chat History</span>
               </button>
             </div>
 
@@ -1301,37 +1593,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           <button
                                             type="button"
                                             disabled={isBusy}
-                                            onClick={() =>
-                                              setConfirmAction({ type: 'soft-delete', user })
-                                            }
-                                            title="Soft delete account (can be restored later)"
-                                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-800 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-50 transition-colors"
+                                            onClick={() => {
+                                              setDeleteConfirmText('');
+                                              setClearRelatedOnDelete(true);
+                                              setConfirmAction({ type: 'delete', user });
+                                            }}
+                                            title="Permanently delete profile, Virtual ID, chats, and all messages forever"
+                                            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 transition-colors"
                                           >
-                                            <UserX className="h-3 w-3" />
-                                            <span>Soft Delete</span>
+                                            <Trash2 className="h-3 w-3" />
+                                            <span>Delete Permanently</span>
                                           </button>
                                         </>
                                       ) : (
                                         <>
-                                          <button
-                                            type="button"
-                                            disabled={isBusy}
-                                            onClick={() =>
-                                              setConfirmAction({ type: 'restore', user })
-                                            }
-                                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
-                                          >
-                                            <RotateCcw className="h-3 w-3" />
-                                            <span>Restore / Re-activate</span>
-                                          </button>
+                                          {accountStatus === 'banned' && (
+                                            <button
+                                              type="button"
+                                              disabled={isBusy}
+                                              onClick={() =>
+                                                setConfirmAction({ type: 'restore', user })
+                                              }
+                                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                                            >
+                                              <RotateCcw className="h-3 w-3" />
+                                              <span>Unban</span>
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
                                             disabled={isBusy}
                                             onClick={() => {
+                                              setDeleteConfirmText('');
                                               setClearRelatedOnDelete(true);
                                               setConfirmAction({ type: 'delete', user });
                                             }}
-                                            title="Permanently delete users/{uid} and reclaim Virtual ID"
+                                            title="Permanently delete profile, Virtual ID, chats, and all messages forever"
                                             className="inline-flex items-center gap-1 rounded-lg border border-rose-300 dark:border-rose-800 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 transition-colors"
                                           >
                                             <Trash2 className="h-3 w-3" />
@@ -1353,7 +1650,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </table>
                 </div>
               </section>
-            ) : (
+            ) : activeTab === 'moderation' ? (
               <div className="space-y-4">
                 {/* Honest Encryption vs. Flagged-Account Moderation Security Notice */}
                 <div className="rounded-2xl border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/30 p-4 sm:p-5 flex items-start gap-3">
@@ -1569,17 +1866,247 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </section>
               </div>
+            ) : null}
+
+            {activeTab === 'chats' && (
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden grid grid-cols-1 lg:grid-cols-[360px_1fr] min-h-[520px] max-h-[calc(100dvh-16rem)]">
+                {/* Left pane: Recent chats across users (limit 50) */}
+                <div
+                  className={`${
+                    selectedAdminChat ? 'hidden lg:flex' : 'flex'
+                  } flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800`}
+                >
+                  <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5 shrink-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                        Recent Chats (Latest 50)
+                      </h2>
+                      <span className="text-[11px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {filteredAllChats.length} shown
+                      </span>
+                    </div>
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="search"
+                        value={allChatsSearch}
+                        onChange={(e) => setAllChatsSearch(e.target.value)}
+                        placeholder="Search by 10-digit NR Virtual ID or name"
+                        className="w-full rounded-xl bg-slate-100 dark:bg-slate-800/80 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex-1 min-h-0 overflow-y-auto nr-scroll divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {allChatsError && (
+                      <div className="m-3 rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                        {allChatsError}
+                      </div>
+                    )}
+                    {allChatsLoading ? (
+                      <div className="p-4 space-y-3">
+                        {Array.from({ length: 5 }).map((_, i) => (
+                          <div key={i} className="flex items-center gap-3">
+                            <div className="h-10 w-10 rounded-full bg-slate-200 dark:bg-slate-800 animate-pulse shrink-0" />
+                            <div className="flex-1 space-y-1.5">
+                              <div className="h-3.5 w-3/5 rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
+                              <div className="h-3 w-4/5 rounded bg-slate-100 dark:bg-slate-800/60 animate-pulse" />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : filteredAllChats.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                        {allChatsSearch.trim()
+                          ? 'No chats match that NR Virtual ID or name.'
+                          : 'No chat threads found.'}
+                      </div>
+                    ) : (
+                      filteredAllChats.map((thread) => {
+                        const ids = thread.participantIds || [];
+                        const firstUid = ids[0] || '';
+                        const secondUid = ids[1] || '';
+                        const firstName = thread.participantNames?.[firstUid] || 'User A';
+                        const secondName = thread.participantNames?.[secondUid] || 'User B';
+                        const firstNum = thread.participantNumbers?.[firstUid] || '';
+                        const secondNum = thread.participantNumbers?.[secondUid] || '';
+                        const isSelected = selectedAdminChat?.chatId === thread.chatId;
+
+                        return (
+                          <button
+                            key={thread.chatId}
+                            type="button"
+                            onClick={() => setSelectedAdminChat(thread)}
+                            className={`w-full px-3.5 py-3 text-left transition-colors flex items-start gap-3 ${
+                              isSelected
+                                ? 'bg-emerald-50/90 dark:bg-emerald-950/40'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                            }`}
+                          >
+                            <div
+                              className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-xs font-bold ${getAvatarTone(
+                                firstUid || thread.chatId
+                              )}`}
+                            >
+                              {getInitials(`${firstName}`)}
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                  {firstName} &amp; {secondName}
+                                </span>
+                                <span className="text-[10px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                                  {formatChatListTime(thread.updatedAt ?? thread.lastMessageAt)}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 font-mono text-[10.5px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                                {firstNum ? formatNrNumber(firstNum) : 'No ID'} ·{' '}
+                                {secondNum ? formatNrNumber(secondNum) : 'No ID'}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Right pane: Read-only thread preview */}
+                <div
+                  className={`${
+                    selectedAdminChat ? 'flex' : 'hidden lg:flex'
+                  } flex-col min-h-0 nr-chat-canvas`}
+                >
+                  {!selectedAdminChat ? (
+                    <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/90 dark:bg-slate-900/90 border border-slate-200/70 dark:border-slate-700 text-slate-400">
+                        <Eye className="h-5 w-5" />
+                      </div>
+                      <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-200">
+                        Read-only thread preview
+                      </p>
+                      <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 max-w-xs">
+                        Select any chat from the left list to inspect its recent messages (up to
+                        100). Custom-passphrase messages remain unreadable.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="sticky top-0 z-10 px-4 py-3 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <button
+                            type="button"
+                            onClick={requestAdminChatPreviewBack}
+                            aria-label="Back to chat list"
+                            className="lg:hidden inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 shrink-0"
+                          >
+                            <ArrowLeft className="h-4 w-4" />
+                          </button>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                              {(selectedAdminChat.participantIds || [])
+                                .map(
+                                  (pid) =>
+                                    selectedAdminChat.participantNames?.[pid] || 'Unknown User'
+                                )
+                                .join(' · ')}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                              {(selectedAdminChat.participantIds || [])
+                                .map((pid) => {
+                                  const num = selectedAdminChat.participantNumbers?.[pid];
+                                  return num ? formatNrNumber(num) : 'No ID';
+                                })
+                                .join(' ↔ ')}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+                          <Eye className="h-3 w-3" />
+                          <span>Read-only</span>
+                        </span>
+                      </div>
+
+                      <div className="flex-1 min-h-0 overflow-y-auto nr-scroll px-4 py-4 space-y-2">
+                        {adminChatMessagesError && (
+                          <div className="rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                            {adminChatMessagesError}
+                          </div>
+                        )}
+                        {adminChatMessagesLoading ? (
+                          <div className="py-12 flex justify-center">
+                            <span className="h-6 w-6 rounded-full border-2 border-emerald-600/30 border-t-emerald-600 animate-spin" />
+                          </div>
+                        ) : adminChatMessages.length === 0 ? (
+                          <div className="py-12 text-center text-xs text-slate-600 dark:text-slate-400">
+                            No messages in this thread yet.
+                          </div>
+                        ) : (
+                          adminChatMessages.map((msg) => {
+                            const isFirstParticipant =
+                              msg.senderId === selectedAdminChat.participantIds?.[0];
+                            const senderName =
+                              selectedAdminChat.participantNames?.[msg.senderId] || 'User';
+                            const senderNum =
+                              selectedAdminChat.participantNumbers?.[msg.senderId] || '';
+                            return (
+                              <div
+                                key={msg.id}
+                                className={`flex ${
+                                  isFirstParticipant ? 'justify-start' : 'justify-end'
+                                }`}
+                              >
+                                <div
+                                  className={`max-w-[82%] sm:max-w-[70%] rounded-xl px-3 py-2 shadow-[0_1px_1px_rgba(15,23,42,0.08)] ${
+                                    isFirstParticipant
+                                      ? 'bg-white dark:bg-[#202c33] text-slate-900 dark:text-slate-100 border border-slate-200/40 dark:border-slate-700/30 rounded-tl-none'
+                                      : 'bg-[#d9fdd3] dark:bg-[#005c4b] text-slate-900 dark:text-slate-100 rounded-tr-none'
+                                  }`}
+                                >
+                                  <p className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 mb-0.5 truncate">
+                                    {senderName}
+                                    {senderNum ? ` · ${formatNrNumber(senderNum)}` : ''}
+                                  </p>
+                                  <p
+                                    className={`text-[13.5px] leading-snug whitespace-pre-wrap break-words ${
+                                      !msg.decryptedOk
+                                        ? 'italic opacity-80 flex items-center gap-1.5'
+                                        : ''
+                                    }`}
+                                  >
+                                    {!msg.decryptedOk && <Lock className="h-3.5 w-3.5 shrink-0" />}
+                                    <span>{msg.plaintext}</span>
+                                  </p>
+                                  <p className="mt-1 text-right text-[10px] text-slate-500/85 dark:text-slate-300/75 tabular-nums">
+                                    {formatMessageTime(msg.createdAt)}
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              </section>
             )}
       </main>
 
-      {/* Confirm Ban / Unban / Reclaim / Delete Modal */}
+      {/* Confirm Ban / Unban / Reclaim / Permanent Delete Modal */}
       {confirmAction && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
+          <div
+            className={`w-full max-w-sm rounded-2xl border p-6 shadow-xl ${
+              confirmAction.type === 'delete'
+                ? 'border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900'
+                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+            }`}
+          >
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -1589,55 +2116,87 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 <ArrowLeft className="h-4 w-4" />
               </button>
-              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              <h2
+                className={`font-display text-lg font-bold ${
+                  confirmAction.type === 'delete'
+                    ? 'text-rose-700 dark:text-rose-400'
+                    : 'text-slate-900 dark:text-white'
+                }`}
+              >
                 {confirmAction.type === 'release'
                   ? 'Reclaim NR Virtual ID?'
                   : confirmAction.type === 'delete'
-                  ? 'Delete account permanently?'
-                  : confirmAction.type === 'soft-delete'
-                  ? 'Soft delete this user?'
+                  ? 'Permanent Delete Warning'
                   : confirmAction.type === 'block'
                   ? 'Ban this user?'
-                  : 'Restore / Re-activate user?'}
+                  : 'Unban / Re-activate user?'}
               </h2>
             </div>
-            <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
-              {confirmAction.type === 'release'
-                ? `This releases Virtual ID ${formatNrNumber(
-                    confirmAction.user.nrNumber
-                  )} from ${confirmAction.user.displayName} and clears their assigned ID so you can reassign or lock it.`
-                : confirmAction.type === 'delete'
-                ? `This permanently deletes ${confirmAction.user.displayName}'s profile (${confirmAction.user.email})${
-                    confirmAction.user.nrNumber
-                      ? ` and reclaims Virtual ID ${formatNrNumber(confirmAction.user.nrNumber)} if it still belongs to this account`
-                      : ''
-                  }. Immutable chat messages are never deleted or modified.`
-                : confirmAction.type === 'soft-delete'
-                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be marked deleted (status: 'deleted', isBlocked: true) and signed out immediately. You can restore them later or delete permanently.`
-                : confirmAction.type === 'block'
-                ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be banned (status: 'banned', isBlocked: true), signed out immediately, and blocked from reading or sending messages.`
-                : `${confirmAction.user.displayName} (${confirmAction.user.email}) will be restored to active status (status: 'active', isBlocked: false) and allowed to chat again immediately.`}
-            </p>
-            {confirmAction.type === 'delete' && (
-              <div className="mt-4 space-y-2.5">
+
+            {confirmAction.type === 'delete' ? (
+              <div className="mt-3 space-y-3">
+                <div className="rounded-xl border border-rose-300 dark:border-rose-800/80 bg-rose-50 dark:bg-rose-950/50 p-3.5 text-xs leading-relaxed text-rose-900 dark:text-rose-100 flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">
+                      This will permanently delete the user&apos;s profile, 10-digit NR Virtual ID,
+                      all chats, and all messages forever. This cannot be undone.
+                    </p>
+                    <p className="mt-1 opacity-90">
+                      Target: <strong>{confirmAction.user.displayName}</strong>
+                      {confirmAction.user.nrNumber
+                        ? ` (${formatNrNumber(confirmAction.user.nrNumber)})`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="confirm-delete-input"
+                    className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Type <span className="font-mono text-rose-600 dark:text-rose-400">DELETE</span>{' '}
+                    to confirm permanent wipe
+                  </label>
+                  <input
+                    id="confirm-delete-input"
+                    type="text"
+                    autoComplete="off"
+                    value={deleteConfirmText}
+                    onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    placeholder="DELETE"
+                    className="w-full rounded-xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono tracking-wider text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-rose-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20"
+                  />
+                </div>
+
                 <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 p-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={clearRelatedOnDelete}
                     onChange={(e) => setClearRelatedOnDelete(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
                   />
-                  <span>
-                    Also clear/dismiss related report &amp; audit entries in the Admin view (chat
-                    messages stay intact).
-                  </span>
+                  <span>Also clear related report entries in the Admin view.</span>
                 </label>
+
                 <p className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
-                  Note: If the email/password login itself needs to be removed, delete it from{' '}
-                  <strong>Firebase Console → Authentication → Users</strong>.
+                  No backup or restore option is kept in Firestore. To also remove the email login,
+                  delete it in <strong>Firebase Console → Authentication → Users</strong>.
                 </p>
               </div>
+            ) : (
+              <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">
+                {confirmAction.type === 'release'
+                  ? `This releases Virtual ID ${formatNrNumber(
+                      confirmAction.user.nrNumber
+                    )} from ${confirmAction.user.displayName} and clears their assigned ID so you can reassign or lock it.`
+                  : confirmAction.type === 'block'
+                  ? `${confirmAction.user.displayName} (${confirmAction.user.email}) will be banned (status: 'banned', isBlocked: true), signed out immediately, and blocked from reading or sending messages.`
+                  : `${confirmAction.user.displayName} (${confirmAction.user.email}) will be restored to active status (status: 'active', isBlocked: false) and allowed to chat again immediately.`}
+              </p>
             )}
+
             <div className="mt-6 flex items-center justify-end gap-2.5">
               <button
                 type="button"
@@ -1648,36 +2207,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
               <button
                 type="button"
+                disabled={
+                  confirmAction.type === 'delete' && deleteConfirmText.trim() !== 'DELETE'
+                }
                 onClick={() => {
                   if (confirmAction.type === 'release') {
                     handleReclaimNumber(confirmAction.user);
                   } else if (confirmAction.type === 'delete') {
                     handleDeleteUser(confirmAction.user, clearRelatedOnDelete);
-                  } else if (confirmAction.type === 'soft-delete') {
-                    handleSetUserLifecycle(confirmAction.user, 'deleted');
                   } else if (confirmAction.type === 'block') {
                     handleSetUserLifecycle(confirmAction.user, 'banned');
                   } else {
                     handleSetUserLifecycle(confirmAction.user, 'active');
                   }
                 }}
-                className={`rounded-lg px-4 py-2 text-xs font-semibold text-white transition-colors ${
+                className={`rounded-lg px-4 py-2 text-xs font-semibold text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                   confirmAction.type === 'restore'
                     ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : confirmAction.type === 'soft-delete'
-                    ? 'bg-amber-600 hover:bg-amber-700'
                     : 'bg-rose-600 hover:bg-rose-700'
                 }`}
               >
                 {confirmAction.type === 'release'
                   ? 'Reclaim ID'
                   : confirmAction.type === 'delete'
-                  ? 'Delete Permanently'
-                  : confirmAction.type === 'soft-delete'
-                  ? 'Soft Delete User'
+                  ? 'Confirm Permanent Delete'
                   : confirmAction.type === 'block'
                   ? 'Ban User'
-                  : 'Restore / Re-activate'}
+                  : 'Unban / Re-activate'}
               </button>
             </div>
           </div>

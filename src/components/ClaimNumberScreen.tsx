@@ -216,7 +216,7 @@ export const ClaimNumberScreen: React.FC<ClaimNumberScreenProps> = ({
     );
 
   return (
-    <div className="min-h-screen w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+    <div className="min-h-screen min-h-dvh w-full max-w-full overflow-x-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       <header className="w-full max-w-4xl mx-auto px-6 py-5 flex items-center justify-between gap-4">
         <BrandLogo size="md" />
         <div className="flex items-center gap-2">

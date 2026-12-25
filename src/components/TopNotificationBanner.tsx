@@ -20,7 +20,7 @@ export const TopNotificationBanner: React.FC<TopNotificationBannerProps> = ({
     <div
       role="status"
       aria-live="polite"
-      className="fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md transition-all duration-200 ease-out"
+      className="fixed top-[max(0.75rem,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-50 w-full max-w-md px-3 sm:px-0 transition-all duration-200 ease-out"
     >
       <div className="flex items-center gap-3 rounded-2xl border border-slate-200/90 dark:border-slate-700/90 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md px-3.5 py-2.5 shadow-xl shadow-slate-900/15 dark:shadow-black/40">
         <button

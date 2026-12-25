@@ -166,8 +166,6 @@ export function playIncomingMessageSound(): void {
   }
 }
 
-export const playNotificationSound = playIncomingMessageSound;
-
 /**
  * Displays a native system/PWA notification via serviceWorkerRegistration.showNotification
  * (with fallback to `new Notification(...)`). Fully wrapped in try/catch so unsupported

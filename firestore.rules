@@ -56,11 +56,11 @@ service cloud.firestore {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && (!('isBlocked' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
-            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false)
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked != true)
         && (!('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
-            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active')
+            || !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status in ['banned', 'deleted']))
         && (!('isDeleted' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
-            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isDeleted == false);
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isDeleted != true);
     }
 
     // ---------------------------------------------------------
@@ -285,7 +285,12 @@ service cloud.firestore {
     function isChatParticipant(chatId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/chats/$(chatId))
-        && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds;
+        && (
+          ('participantIds' in get(/databases/$(database)/documents/chats/$(chatId)).data
+            && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds)
+          || ('participants' in get(/databases/$(database)/documents/chats/$(chatId)).data
+            && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants)
+        );
     }
 
     // ---------------------------------------------------------
@@ -396,10 +401,15 @@ service cloud.firestore {
     match /chats/{chatId} {
       allow get: if isValidId(chatId)
         && isSignedIn()
-        && (isAdmin() || (isActiveUser() && (resource == null || request.auth.uid in existing().participantIds)));
+        && (isAdmin() || (isActiveUser() && (
+          resource == null
+          || ('participantIds' in existing() && request.auth.uid in existing().participantIds)
+          || ('participants' in existing() && request.auth.uid in existing().participants)
+        )));
 
-      allow list: if isAdmin()
-        || (isActiveUser() && request.auth.uid in resource.data.participantIds);
+      allow list: if isAdmin();
+      allow list: if isActiveUser() && request.auth.uid in resource.data.participantIds;
+      allow list: if isActiveUser() && request.auth.uid in resource.data.participants;
 
       allow create: if isValidId(chatId)
         && isActiveUser()
@@ -474,7 +484,7 @@ service cloud.firestore {
             || (existing().status == 'delivered' && incoming().status == 'read')
           );
 
-        allow delete: if false;
+        allow delete: if isValidId(chatId) && isValidId(messageId) && isAdmin();
       }
     }
 
@@ -504,6 +514,97 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedAt']);
 
       allow delete: if isValidId(reportId) && isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /calls/{callId} — App-to-App WebRTC Call Signaling
+    // Scoped strictly to callerUid and calleeUid (no emails or phone numbers)
+    // ---------------------------------------------------------
+    match /calls/{callId} {
+      function isCallParticipant(data) {
+        return isSignedIn()
+          && (request.auth.uid == data.callerUid || request.auth.uid == data.calleeUid);
+      }
+
+      allow get: if isValidId(callId)
+        && isActiveUser()
+        && isCallParticipant(existing());
+
+      allow list: if isActiveUser() && request.auth.uid == resource.data.calleeUid;
+      allow list: if isActiveUser() && request.auth.uid == resource.data.callerUid;
+
+      allow create: if isValidId(callId)
+        && isActiveUser()
+        && incoming().keys().hasAll([
+          'callId', 'callerUid', 'callerName', 'callerNrId',
+          'calleeUid', 'calleeName', 'calleeNrId',
+          'type', 'status', 'offer', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'callId', 'callerUid', 'callerName', 'callerNrId',
+          'calleeUid', 'calleeName', 'calleeNrId',
+          'type', 'status', 'offer', 'answer', 'createdAt', 'updatedAt'
+        ])
+        && incoming().callId == callId
+        && incoming().callerUid == request.auth.uid
+        && incoming().calleeUid is string
+        && incoming().calleeUid != request.auth.uid
+        && incoming().type in ['audio', 'video']
+        && incoming().status == 'ringing'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(callId)
+        && isActiveUser()
+        && isCallParticipant(existing())
+        && incoming().callerUid == existing().callerUid
+        && incoming().calleeUid == existing().calleeUid
+        && incoming().type == existing().type
+        && incoming().status in ['ringing', 'connected', 'ended', 'declined']
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['answer', 'status', 'updatedAt']);
+
+      allow delete: if isValidId(callId) && isAdmin();
+
+      match /callerCandidates/{candId} {
+        allow read: if isValidId(callId)
+          && isActiveUser()
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && isCallParticipant(get(/databases/$(database)/documents/calls/$(callId)).data);
+        allow create: if isValidId(callId)
+          && isActiveUser()
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && request.auth.uid == get(/databases/$(database)/documents/calls/$(callId)).data.callerUid;
+        allow delete: if isValidId(callId) && isAdmin();
+      }
+
+      match /calleeCandidates/{candId} {
+        allow read: if isValidId(callId)
+          && isActiveUser()
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && isCallParticipant(get(/databases/$(database)/documents/calls/$(callId)).data);
+        allow create: if isValidId(callId)
+          && isActiveUser()
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && request.auth.uid == get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid;
+        allow delete: if isValidId(callId) && isAdmin();
+      }
+    }
+
+    // ---------------------------------------------------------
+    // /adminLogs/{logId} — Minimal Admin Audit Logs (No message content)
+    // ---------------------------------------------------------
+    match /adminLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && incoming().keys().hasOnly([
+          'action', 'targetUid', 'deletedBy', 'deletedAt',
+          'deletedChatsCount', 'deletedMessagesCount'
+        ])
+        && incoming().action == 'PERMANENT_DELETE'
+        && incoming().deletedAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

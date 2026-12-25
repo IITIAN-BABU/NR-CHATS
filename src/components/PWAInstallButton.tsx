@@ -70,7 +70,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           <div
             role="status"
             aria-live="polite"
-            className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2 text-xs font-medium shadow-lg"
+            className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] w-fit max-w-[calc(100%-1.5rem)] sm:max-w-md rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-2 text-xs font-medium text-center shadow-lg"
           >
             {inlineToast}
           </div>,
@@ -87,7 +87,7 @@ export const OfflineBanner: React.FC = () => {
   return (
     <div
       role="status"
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-xs font-medium text-white shadow-lg"
+      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md flex items-center justify-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-xs font-medium text-white text-center shadow-lg"
     >
       <WifiOff className="h-3.5 w-3.5 shrink-0" />
       <span>Offline — messages will send once you reconnect.</span>
