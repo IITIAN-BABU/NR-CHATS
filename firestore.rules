@@ -137,7 +137,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'chatId', 'participantIds', 'participants', 'participantNames', 'participantNumbers',
           'hiddenFor', 'clearedAt', 'lastMessage', 'lastSenderId',
-          'lastMessageAt', 'lastMessageSenderId', 'updatedAt'
+          'lastMessageAt', 'lastMessageSenderId', 'unreadCounts', 'updatedAt'
         ])
         && (!('chatId' in data) || data.chatId == chatId)
         && (!('hiddenFor' in data) || (data.hiddenFor is list && data.hiddenFor.size() <= 2))
@@ -146,6 +146,7 @@ service cloud.firestore {
         && (!('lastSenderId' in data) || (data.lastSenderId is string && data.lastSenderId.size() <= 128))
         && (!('lastMessageSenderId' in data) || (data.lastMessageSenderId is string && data.lastMessageSenderId.size() <= 128))
         && (!('lastMessageAt' in data) || data.lastMessageAt is timestamp)
+        && (!('unreadCounts' in data) || (data.unreadCounts is map && data.unreadCounts.size() <= 2))
         && data.updatedAt is timestamp;
 
       let isFullDoc =
@@ -427,19 +428,26 @@ service cloud.firestore {
         && (!('lastMessageAt' in incoming()) || incoming().lastMessageAt == request.time);
 
       allow update: if isValidId(chatId)
-        && isActiveUser()
-        && request.auth.uid in existing().participantIds
-        && isValidChatThread(incoming(), chatId)
-        && (!('chatId' in existing()) || incoming().chatId == existing().chatId)
-        && incoming().participantIds == existing().participantIds
-        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-        && incoming().updatedAt == request.time
-        && isValidBlockChange(incoming(), existing())
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'chatId', 'participants', 'participantNames', 'participantNumbers',
-          'lastMessageCiphertext', 'lastMessageIv', 'lastMessage', 'lastSenderId', 'lastMessageSenderId',
-          'lastMessageAt', 'unreadCounts', 'blockedBy', 'hiddenFor', 'clearedAt', 'createdAt', 'updatedAt'
-        ]);
+        && (
+          (isAdmin()
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessage', 'unreadCounts', 'updatedAt'
+            ]))
+          || (isActiveUser()
+            && request.auth.uid in existing().participantIds
+            && isValidChatThread(incoming(), chatId)
+            && (!('chatId' in existing()) || incoming().chatId == existing().chatId)
+            && incoming().participantIds == existing().participantIds
+            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+            && incoming().updatedAt == request.time
+            && isValidBlockChange(incoming(), existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'chatId', 'participants', 'participantNames', 'participantNumbers',
+              'lastMessageCiphertext', 'lastMessageIv', 'lastMessage', 'lastSenderId', 'lastMessageSenderId',
+              'lastMessageAt', 'unreadCounts', 'blockedBy', 'hiddenFor', 'clearedAt', 'createdAt', 'updatedAt'
+            ]))
+        );
 
       allow delete: if isValidId(chatId) && isAdmin();
 
@@ -470,13 +478,12 @@ service cloud.firestore {
           && !('readAt' in incoming())
           && incoming().createdAt == request.time;
 
-        // Recipient marks delivered/read; participant may add self to deletedFor; sender may delete for everyone
+        // Recipient marks delivered/read; participant may add self to deletedFor; sender or admin may delete for everyone
         allow update: if isValidId(chatId)
           && isValidId(messageId)
-          && isActiveUser()
-          && isChatParticipant(chatId)
-          && incoming().senderId == existing().senderId
-          && incoming().createdAt == existing().createdAt
+          && (isAdmin() || (isActiveUser() && isChatParticipant(chatId)))
+          && (!('senderId' in existing()) || incoming().senderId == existing().senderId)
+          && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
           && (
             // Action 1: Recipient marks delivered/read (never alter ciphertext or senderId)
             (isValidEncryptedMessage(incoming(), chatId, messageId)
@@ -493,8 +500,11 @@ service cloud.firestore {
               && incoming().deletedFor.size() <= 5
               && request.auth.uid in incoming().deletedFor
               && (!('deletedFor' in existing()) || incoming().deletedFor.hasAll(existing().deletedFor)))
-            // Action 3: Delete for Everyone (sender only)
-            || (request.auth.uid == existing().senderId
+            // Action 3: Delete for Everyone (sender or admin)
+            || ((isAdmin()
+                || ('senderId' in existing() && request.auth.uid == existing().senderId)
+                || ('fromUid' in existing() && request.auth.uid == existing().fromUid)
+                || ('uid' in existing() && request.auth.uid == existing().uid))
               && incoming().isDeletedForEveryone == true
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'isDeletedForEveryone', 'text', 'ciphertext', 'iv', 'deletedAt'
@@ -507,7 +517,9 @@ service cloud.firestore {
             isAdmin()
             || (isActiveUser()
               && isChatParticipant(chatId)
-              && request.auth.uid == existing().senderId)
+              && (('senderId' in existing() && request.auth.uid == existing().senderId)
+                || ('fromUid' in existing() && request.auth.uid == existing().fromUid)
+                || ('uid' in existing() && request.auth.uid == existing().uid)))
           );
       }
     }

@@ -66,6 +66,8 @@ export interface EncryptedMessage {
   id: string;
   chatId: string;
   senderId: string;
+  fromUid?: string;
+  uid?: string;
   recipientId?: string;
   receiverId?: string;
   ciphertext?: string;
