@@ -16,6 +16,7 @@ import { auth, db, isAdminEmail, testFirestoreConnection } from './lib/firebaseC
 import { clearUserChatCache, pruneStaleLocalCaches, readCachedThreads } from './lib/chatCache';
 import { clearUserSessionCaches } from './lib/crypto';
 import { handleFirestoreError, OperationType } from './lib/firestoreErrors';
+import { installGlobalAudioUnlockListeners } from './lib/notifications';
 import { useBackHandler } from './hooks/useBackNavigation';
 import type { ThemeMode, UserProfile, ViewportMode } from './types/chat';
 import { AdminDashboard } from './components/AdminDashboard';
@@ -81,9 +82,10 @@ function AppInner() {
     }
   }, [viewportMode]);
 
-  // Startup Firestore connectivity check
+  // Startup Firestore connectivity check & global first-tap audio unlock
   useEffect(() => {
     testFirestoreConnection();
+    installGlobalAudioUnlockListeners();
   }, []);
 
   // Auth Readiness Gate — clear previous user's cached chat state on logout or account switch

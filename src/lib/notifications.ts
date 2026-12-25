@@ -93,6 +93,19 @@ export async function requestBrowserNotificationPermission(): Promise<
 }
 
 let sharedAudioCtx: AudioContext | null = null;
+let audioUnlocked = false;
+let unlockListenersInstalled = false;
+const audioUnlockSubscribers = new Set<(unlocked: boolean) => void>();
+
+function notifyAudioUnlockChange(unlocked: boolean): void {
+  audioUnlockSubscribers.forEach((cb) => {
+    try {
+      cb(unlocked);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
 
 function getOrCreateAudioContext(): AudioContext | null {
   try {
@@ -104,28 +117,34 @@ function getOrCreateAudioContext(): AudioContext | null {
     if (!sharedAudioCtx) {
       sharedAudioCtx = new AudioCtx();
     }
+    if (sharedAudioCtx.state === 'running' && !audioUnlocked) {
+      audioUnlocked = true;
+      notifyAudioUnlockChange(true);
+    }
     return sharedAudioCtx;
   } catch {
     return null;
   }
 }
 
-/**
- * Safely initializes and resumes the shared AudioContext on user gesture
- * so mobile/desktop autoplay policies allow incoming message chimes.
- */
-export function unlockAudioContext(): void {
-  try {
-    const ctx = getOrCreateAudioContext();
-    if (!ctx) return;
-    if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
-    }
-  } catch {
-    // Audio silently ignored when blocked or unsupported
+export function isAudioUnlocked(): boolean {
+  if (sharedAudioCtx && sharedAudioCtx.state === 'running') {
+    audioUnlocked = true;
   }
+  return audioUnlocked;
 }
 
+export function subscribeAudioUnlock(cb: (unlocked: boolean) => void): () => void {
+  audioUnlockSubscribers.add(cb);
+  return () => {
+    audioUnlockSubscribers.delete(cb);
+  };
+}
+
+/**
+ * Safely ensures AudioContext is created and resumed inside try/catch.
+ * Never throws unhandled promise rejections.
+ */
 export async function resumeAudioContext(): Promise<boolean> {
   try {
     const ctx = getOrCreateAudioContext();
@@ -133,16 +152,62 @@ export async function resumeAudioContext(): Promise<boolean> {
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
-    return ctx.state === 'running';
+    const running = ctx.state === 'running';
+    if (running !== audioUnlocked) {
+      audioUnlocked = running;
+      notifyAudioUnlockChange(running);
+    } else if (running) {
+      audioUnlocked = true;
+    }
+    return running;
   } catch {
     return false;
   }
 }
 
-let ringbackIntervalId: number | null = null;
-let ringtoneIntervalId: number | null = null;
-const ringbackOscs = new Set<OscillatorNode>();
-const ringtoneOscs = new Set<OscillatorNode>();
+/**
+ * Safely initializes and resumes the shared AudioContext on user gesture
+ * so mobile/desktop autoplay policies allow incoming chimes and ringtones.
+ */
+export function unlockAudioContext(): void {
+  void resumeAudioContext();
+}
+
+/**
+ * Installs global once-per-session `pointerdown` and `keydown` listeners
+ * anywhere in the app to unlock Web Audio reliably on the first interaction.
+ */
+export function installGlobalAudioUnlockListeners(): void {
+  if (typeof window === 'undefined' || unlockListenersInstalled) return;
+  unlockListenersInstalled = true;
+
+  const handleFirstGesture = () => {
+    void resumeAudioContext().then((running) => {
+      if (running) {
+        window.removeEventListener('pointerdown', handleFirstGesture, true);
+        window.removeEventListener('keydown', handleFirstGesture, true);
+      }
+    });
+  };
+
+  try {
+    window.addEventListener('pointerdown', handleFirstGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', handleFirstGesture, { capture: true, passive: true });
+  } catch {
+    // Ignore listener registration errors
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Call Ring Engine (single active ringIntervalRef + activeCallIdRef)
+// Completely isolated from the one-shot Message Chime Player.
+// ---------------------------------------------------------------------------
+let ringIntervalRef: number | null = null;
+let activeCallIdRef: string | null = null;
+let activeRingMode: 'outgoing' | 'incoming' | null = null;
+let ringGeneration = 0;
+const ringOscs = new Set<OscillatorNode>();
+const msgOscs = new Set<OscillatorNode>();
 
 function stopOscillatorSet(set: Set<OscillatorNode>): void {
   set.forEach((osc) => {
@@ -204,51 +269,95 @@ function scheduleDualToneBurst(
   }
 }
 
-export function stopOutgoingRingback(): void {
-  if (ringbackIntervalId !== null) {
-    window.clearInterval(ringbackIntervalId);
-    ringbackIntervalId = null;
-  }
-  stopOscillatorSet(ringbackOscs);
+export function isCallRingActive(): boolean {
+  return ringIntervalRef !== null || activeCallIdRef !== null;
 }
 
-export function stopIncomingRingtone(): void {
-  if (ringtoneIntervalId !== null) {
-    window.clearInterval(ringtoneIntervalId);
-    ringtoneIntervalId = null;
+export function stopCallRing(callId?: string): void {
+  if (callId && activeCallIdRef && activeCallIdRef !== callId) {
+    return;
   }
-  stopOscillatorSet(ringtoneOscs);
+  ringGeneration += 1;
+  if (ringIntervalRef !== null) {
+    window.clearInterval(ringIntervalRef);
+    ringIntervalRef = null;
+  }
+  activeCallIdRef = null;
+  activeRingMode = null;
+  stopOscillatorSet(ringOscs);
+}
+
+export function stopOutgoingRingback(callId?: string): void {
+  if (activeRingMode === 'outgoing' || !callId) {
+    stopCallRing(callId);
+  }
+}
+
+export function stopIncomingRingtone(callId?: string): void {
+  if (activeRingMode === 'incoming' || !callId) {
+    stopCallRing(callId);
+  }
 }
 
 export function stopAllCallSounds(): void {
-  stopOutgoingRingback();
-  stopIncomingRingtone();
+  stopCallRing();
 }
 
 /**
- * Plays a soft, repeating dual-tone outgoing ringback (440Hz + 480Hz, ~1.1s ON / 2.1s OFF)
- * while the caller waits for the callee to answer. No external MP3 required.
+ * Starts the repeating soft outgoing ringback tone (440Hz + 480Hz, ~1.1s ON / 2.1s OFF)
+ * strictly for the given `callId`. Stops immediately on `stopCallRing()`.
  */
-export function startOutgoingRingback(): void {
-  stopAllCallSounds();
-  if (!isNotificationSoundEnabled()) return;
+export async function startOutgoingRingback(callId: string): Promise<void> {
+  if (!callId) return;
+  if (!isNotificationSoundEnabled()) {
+    stopCallRing();
+    return;
+  }
+  if (activeCallIdRef === callId && activeRingMode === 'outgoing' && ringIntervalRef !== null) {
+    return;
+  }
+
+  stopCallRing();
+  const myGeneration = ringGeneration;
+  activeCallIdRef = callId;
+  activeRingMode = 'outgoing';
 
   try {
     const ctx = getOrCreateAudioContext();
-    if (!ctx) return;
+    if (!ctx) {
+      if (ringGeneration === myGeneration) stopCallRing(callId);
+      return;
+    }
+
     if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+      try {
+        await ctx.resume();
+      } catch {
+        // Ignore resume failure
+      }
+    }
+
+    // Abort if call ended/changed while awaiting ctx.resume()
+    if (ringGeneration !== myGeneration || activeCallIdRef !== callId) {
+      return;
+    }
+    if (ctx.state === 'running' && !audioUnlocked) {
+      audioUnlocked = true;
+      notifyAudioUnlockChange(true);
     }
 
     const playPulse = () => {
       try {
+        if (ringGeneration !== myGeneration || activeCallIdRef !== callId) {
+          return;
+        }
         if (!isNotificationSoundEnabled()) {
-          stopOutgoingRingback();
+          stopCallRing(callId);
           return;
         }
         const activeCtx = getOrCreateAudioContext();
         if (!activeCtx || activeCtx.state !== 'running') return;
-        scheduleDualToneBurst(activeCtx, ringbackOscs, 440, 480, 0, 1.1, 0.032);
+        scheduleDualToneBurst(activeCtx, ringOscs, 440, 480, 0, 1.1, 0.032);
       } catch {
         // Ignore transient Web Audio errors
       }
@@ -257,37 +366,81 @@ export function startOutgoingRingback(): void {
     if (ctx.state === 'running') {
       playPulse();
     }
-    ringbackIntervalId = window.setInterval(playPulse, 3200);
+    ringIntervalRef = window.setInterval(playPulse, 3200);
   } catch {
-    // Audio silently ignored when blocked or unsupported
+    if (ringGeneration === myGeneration) stopCallRing(callId);
   }
 }
 
 /**
- * Plays a distinct repeating incoming phone ringtone (two quick bright bursts)
- * while status === 'ringing'. Returns { blocked: true } when autoplay suspends AudioContext
- * so the UI can show a "Tap to Unmute Ring" button.
+ * Starts the repeating incoming phone ringtone (two crisp bright bursts)
+ * strictly for the given `callId`. Returns `{ blocked: true }` if AudioContext
+ * is suspended / not unlocked so the UI can show "Tap to Enable Ringtone".
  */
-export function startIncomingRingtone(
+export async function startIncomingRingtone(
+  callId: string,
   onBlockedChange?: (blocked: boolean) => void
-): { blocked: boolean } {
-  stopAllCallSounds();
+): Promise<{ blocked: boolean }> {
+  if (!callId) {
+    onBlockedChange?.(false);
+    return { blocked: false };
+  }
   if (!isNotificationSoundEnabled()) {
+    stopCallRing();
     onBlockedChange?.(false);
     return { blocked: false };
   }
 
+  // Never restart an already-active ring for the exact same call unless resuming from blocked state
+  if (
+    activeCallIdRef === callId &&
+    activeRingMode === 'incoming' &&
+    ringIntervalRef !== null &&
+    isAudioUnlocked()
+  ) {
+    onBlockedChange?.(false);
+    return { blocked: false };
+  }
+
+  stopCallRing();
+  const myGeneration = ringGeneration;
+  activeCallIdRef = callId;
+  activeRingMode = 'incoming';
+
   try {
     const ctx = getOrCreateAudioContext();
     if (!ctx) {
+      if (ringGeneration === myGeneration) stopCallRing(callId);
       onBlockedChange?.(false);
       return { blocked: false };
     }
 
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Autoplay blocked until user gesture
+      }
+    }
+
+    // Abort if call was answered/declined/ended while awaiting resume()
+    if (ringGeneration !== myGeneration || activeCallIdRef !== callId) {
+      return { blocked: false };
+    }
+
+    const running = ctx.state === 'running';
+    if (running) {
+      audioUnlocked = true;
+      notifyAudioUnlockChange(true);
+    }
+
     const playRingPattern = () => {
       try {
+        if (ringGeneration !== myGeneration || activeCallIdRef !== callId) {
+          return;
+        }
         if (!isNotificationSoundEnabled()) {
-          stopIncomingRingtone();
+          stopCallRing(callId);
           onBlockedChange?.(false);
           return;
         }
@@ -297,10 +450,14 @@ export function startIncomingRingtone(
           onBlockedChange?.(true);
           return;
         }
+        if (!audioUnlocked) {
+          audioUnlocked = true;
+          notifyAudioUnlockChange(true);
+        }
         onBlockedChange?.(false);
         // Classic double-burst ring pattern distinct from message chime & ringback
-        scheduleDualToneBurst(activeCtx, ringtoneOscs, 740, 987.77, 0, 0.3, 0.075);
-        scheduleDualToneBurst(activeCtx, ringtoneOscs, 740, 987.77, 0.44, 0.3, 0.075);
+        scheduleDualToneBurst(activeCtx, ringOscs, 740, 987.77, 0, 0.3, 0.08);
+        scheduleDualToneBurst(activeCtx, ringOscs, 740, 987.77, 0.44, 0.3, 0.08);
         try {
           navigator.vibrate?.([220, 120, 220]);
         } catch {
@@ -311,46 +468,49 @@ export function startIncomingRingtone(
       }
     };
 
-    let initiallyBlocked = ctx.state !== 'running';
-    if (initiallyBlocked) {
-      ctx
-        .resume()
-        .then(() => {
-          if (ctx.state === 'running' && ringtoneIntervalId !== null) {
-            onBlockedChange?.(false);
-            playRingPattern();
-          } else if (ringtoneIntervalId !== null) {
-            onBlockedChange?.(true);
-          }
-        })
-        .catch(() => {
-          if (ringtoneIntervalId !== null) {
-            onBlockedChange?.(true);
-          }
-        });
-    } else {
+    const blocked = !running || !audioUnlocked;
+    onBlockedChange?.(blocked);
+    if (!blocked) {
       playRingPattern();
     }
 
-    ringtoneIntervalId = window.setInterval(playRingPattern, 2600);
-    return { blocked: initiallyBlocked };
+    ringIntervalRef = window.setInterval(playRingPattern, 2600);
+    return { blocked };
   } catch {
+    if (ringGeneration === myGeneration) stopCallRing(callId);
     onBlockedChange?.(false);
     return { blocked: false };
   }
 }
 
-/**
- * Plays a soft, pleasant WhatsApp-style two-note chime (~0.25s) using Web Audio API.
- * No external MP3 files required. Fully wrapped in try/catch.
- */
-export function playIncomingMessageSound(): void {
+// ---------------------------------------------------------------------------
+// Dedicated One-Shot Message Chime Player (NEVER loops, NEVER touches call ring)
+// ---------------------------------------------------------------------------
+export async function playIncomingMessageSound(options?: { force?: boolean }): Promise<void> {
+  const force = Boolean(options?.force);
+  if (!force) {
+    if (!isNotificationSoundEnabled()) return;
+    // Never let a message chime cancel, overwrite, or overlap an active call ringtone
+    if (isCallRingActive()) return;
+  }
+
   try {
     const ctx = getOrCreateAudioContext();
     if (!ctx) return;
     if (ctx.state === 'suspended') {
-      ctx.resume().catch(() => {});
+      try {
+        await ctx.resume();
+      } catch {
+        return;
+      }
     }
+    if (ctx.state !== 'running') return;
+    if (!audioUnlocked) {
+      audioUnlocked = true;
+      notifyAudioUnlockChange(true);
+    }
+    // Re-check after await in case a call started ringing in the meantime
+    if (!force && (isCallRingActive() || !isNotificationSoundEnabled())) return;
 
     const now = ctx.currentTime;
     const playTone = (
@@ -368,11 +528,25 @@ export function playIncomingMessageSound(): void {
       gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
       osc.connect(gain);
       gain.connect(ctx.destination);
+      msgOscs.add(osc);
+      osc.onended = () => {
+        msgOscs.delete(osc);
+        try {
+          osc.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+        try {
+          gain.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      };
       osc.start(now + startOffset);
       osc.stop(now + startOffset + duration + 0.02);
     };
 
-    // Soft rising two-note pop chime (~0.25s total)
+    // Soft rising one-shot two-note pop chime (~0.25s total)
     playTone(587.33, 0, 0.11, 0.11); // D5
     playTone(880, 0.085, 0.16, 0.09); // A5
   } catch {
@@ -381,25 +555,32 @@ export function playIncomingMessageSound(): void {
 }
 
 /**
- * Displays a native system/PWA notification via serviceWorkerRegistration.showNotification
- * (with fallback to `new Notification(...)`). Fully wrapped in try/catch so unsupported
- * or blocked environments never throw errors.
+ * Displays a native system/PWA message notification via
+ * ServiceWorkerRegistration.showNotification (with fallback to `new Notification(...)`).
+ * Uses `tag: 'nr-msg-' + messageId` and `renotify: false` so duplicates never buzz twice.
  */
 export function showBrowserNotification(
   title: string,
   body: string,
   chatId?: string,
-  onClick?: () => void
+  onClick?: () => void,
+  messageId?: string
 ): void {
   if (getNotificationPermission() !== 'granted') return;
+
+  const tag = messageId
+    ? `nr-msg-${messageId}`
+    : chatId
+    ? `nr-msg-${chatId}`
+    : 'nr-chats-message';
 
   const options: NotificationOptions & { renotify?: boolean } = {
     body,
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
-    tag: chatId || 'nr-chats-message',
-    renotify: true,
-    data: { chatId: chatId || '' },
+    tag,
+    renotify: false,
+    data: { chatId: chatId || '', messageId: messageId || '' },
   };
 
   const fallbackNewNotification = () => {

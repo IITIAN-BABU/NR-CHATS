@@ -1564,12 +1564,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             }
 
             if (!isMuted && isNotificationSoundEnabled()) {
-              playIncomingMessageSound();
-              try {
-                navigator.vibrate?.(80);
-              } catch {
-                // Ignore vibration errors
-              }
+              void playIncomingMessageSound();
             }
 
             if (
@@ -1585,7 +1580,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               showBrowserNotification(
                 title,
                 item.view.decryptedOk ? item.view.plaintext : 'New message',
-                activeChatId
+                activeChatId,
+                undefined,
+                item.msgId
               );
             }
           }
@@ -2088,7 +2085,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       setNotificationSoundEnabled(next);
       if (next) {
         unlockAudioContext();
-        playIncomingMessageSound();
+        void playIncomingMessageSound({ force: true });
         showToast('Sound ON');
       } else {
         showToast('Sound OFF');

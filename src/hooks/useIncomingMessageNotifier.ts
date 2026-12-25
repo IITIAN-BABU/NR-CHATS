@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatNrNumber, isValidTenDigitNumber } from '../lib/formatters';
 import {
   getNotificationPermission,
+  installGlobalAudioUnlockListeners,
+  isCallRingActive,
   isNotificationSoundEnabled,
   playIncomingMessageSound,
   showBrowserNotification,
-  unlockAudioContext,
 } from '../lib/notifications';
 import type { DecryptedChatThread } from '../types/chat';
 
@@ -56,7 +57,7 @@ export function useIncomingMessageNotifier({
   const initializedRef = useRef(false);
   const lastUidRef = useRef<string>(currentUid);
   const lastSeenTsRef = useRef<Map<string, number>>(new Map());
-  const notifiedEventKeysRef = useRef<Set<string>>(new Set());
+  const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const dismissTimerRef = useRef<number | null>(null);
   const activeChatIdRef = useRef<string | null>(activeChatId);
   const notificationEnabledRef = useRef<boolean>(notificationEnabled);
@@ -94,28 +95,14 @@ export function useIncomingMessageNotifier({
       lastUidRef.current = currentUid;
       initializedRef.current = false;
       lastSeenTsRef.current = new Map();
-      notifiedEventKeysRef.current = new Set();
+      seenMessageIdsRef.current = new Set();
       dismissBanner();
     }
   }, [currentUid, dismissBanner]);
 
-  // Unlock Web Audio context safely on the user's first pointer or key tap inside the app
+  // Ensure global first pointerdown/keydown unlock listeners are installed
   useEffect(() => {
-    try {
-      const unlockOnce = () => {
-        unlockAudioContext();
-      };
-      window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true });
-      window.addEventListener('click', unlockOnce, { once: true, passive: true });
-      window.addEventListener('keydown', unlockOnce, { once: true, passive: true });
-      return () => {
-        window.removeEventListener('pointerdown', unlockOnce);
-        window.removeEventListener('click', unlockOnce);
-        window.removeEventListener('keydown', unlockOnce);
-      };
-    } catch {
-      return undefined;
-    }
+    installGlobalAudioUnlockListeners();
   }, []);
 
   // Clear banner timer on unmount
@@ -148,6 +135,13 @@ export function useIncomingMessageNotifier({
             getMillisSafe(thread.lastMessageAt)
           );
           nextSeen.set(thread.chatId, ts);
+          const seedMsgId = `${thread.chatId}-${ts}`;
+          seenMessageIdsRef.current.add(seedMsgId);
+        }
+        while (seenMessageIdsRef.current.size > 250) {
+          const oldest = seenMessageIdsRef.current.values().next().value;
+          if (!oldest) break;
+          seenMessageIdsRef.current.delete(oldest);
         }
         lastSeenTsRef.current = nextSeen;
         initializedRef.current = true;
@@ -181,14 +175,15 @@ export function useIncomingMessageNotifier({
           isFromOtherUser &&
           (isDifferentThread || isAppHidden)
         ) {
-          const eventKey = `${thread.chatId}:${currentTs}:${senderUid}`;
-          if (notifiedEventKeysRef.current.has(eventKey)) {
+          const messageId = `${thread.chatId}-${currentTs}`;
+          if (seenMessageIdsRef.current.has(messageId)) {
             continue;
           }
-          notifiedEventKeysRef.current.add(eventKey);
-          if (notifiedEventKeysRef.current.size > 250) {
-            const firstKey = notifiedEventKeysRef.current.values().next().value;
-            if (firstKey) notifiedEventKeysRef.current.delete(firstKey);
+          seenMessageIdsRef.current.add(messageId);
+          while (seenMessageIdsRef.current.size > 250) {
+            const oldest = seenMessageIdsRef.current.values().next().value;
+            if (!oldest) break;
+            seenMessageIdsRef.current.delete(oldest);
           }
 
           const preview = thread.isLocked
@@ -224,9 +219,15 @@ export function useIncomingMessageNotifier({
             (isAppHidden || isDifferentThread)
           ) {
             try {
-              showBrowserNotification(notifTitle, preview, thread.chatId, () => {
-                onOpenChatRef.current(thread.chatId);
-              });
+              showBrowserNotification(
+                notifTitle,
+                preview,
+                thread.chatId,
+                () => {
+                  onOpenChatRef.current(thread.chatId);
+                },
+                messageId
+              );
             } catch {
               // Ignore native notification failures
             }
@@ -237,12 +238,8 @@ export function useIncomingMessageNotifier({
       lastSeenTsRef.current = nextSeen;
 
       if (latestAlert) {
-        if (isNotificationSoundEnabled()) {
-          try {
-            playIncomingMessageSound();
-          } catch {
-            // Ignore sound playback errors
-          }
+        if (isNotificationSoundEnabled() && !isCallRingActive()) {
+          void playIncomingMessageSound();
           try {
             navigator.vibrate?.(100);
           } catch {

@@ -4,11 +4,14 @@ import { auth } from '../lib/firebaseConfig';
 import { formatNrNumber, isValidTenDigitNumber } from '../lib/formatters';
 import {
   getNotificationPermission,
+  isAudioUnlocked,
+  isNotificationSoundEnabled,
   resumeAudioContext,
   showCallNotification,
   startIncomingRingtone,
   startOutgoingRingback,
-  stopAllCallSounds,
+  stopCallRing,
+  subscribeAudioUnlock,
 } from '../lib/notifications';
 import {
   addIceCandidateDoc,
@@ -63,6 +66,7 @@ export function useWebRTCCall({
   const [callDurationSec, setCallDurationSec] = useState(0);
   const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>('new');
   const [ringBlocked, setRingBlocked] = useState(false);
+  const [outgoingStatus, setOutgoingStatus] = useState<CallDocument['status'] | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -103,7 +107,7 @@ export function useWebRTCCall({
         window.clearTimeout(ringTimerRef.current);
         ringTimerRef.current = null;
       }
-      stopAllCallSounds();
+      stopCallRing();
       stopDurationTimer();
 
       callUnsubRef.current?.();
@@ -143,6 +147,7 @@ export function useWebRTCCall({
         setCallDurationSec(0);
         setConnectionState('new');
         setRingBlocked(false);
+        setOutgoingStatus(null);
         setPhase('idle');
       }
     },
@@ -176,7 +181,7 @@ export function useWebRTCCall({
   const declineIncomingCall = useCallback(async () => {
     const pending = incomingCall;
     if (!pending) return;
-    stopAllCallSounds();
+    stopCallRing(pending.callId);
     setRingBlocked(false);
     handledCallIdsRef.current.add(pending.callId);
     setIncomingCall(null);
@@ -219,6 +224,7 @@ export function useWebRTCCall({
       setIsCameraOff(false);
       setIsSpeakerOn(true);
       setConnectionState('new');
+      setOutgoingStatus(null);
       setActiveCall({
         callId,
         peerUid: peer.peerUid,
@@ -240,6 +246,8 @@ export function useWebRTCCall({
         onConnectionStateChange: (state) => {
           setConnectionState(state);
           if (state === 'connected') {
+            stopCallRing(callId);
+            setOutgoingStatus('connected');
             setPhase((prev) => {
               if (prev !== 'active') startDurationTimer();
               return 'active';
@@ -269,6 +277,9 @@ export function useWebRTCCall({
           type,
           offer,
         });
+        if (activeCallIdRef.current === callId) {
+          setOutgoingStatus('ringing');
+        }
       } catch (err) {
         const code = String((err as { code?: string })?.code ?? '').toLowerCase();
         cleanupResources(true);
@@ -296,17 +307,24 @@ export function useWebRTCCall({
           cleanupResources(true);
           return;
         }
+        setOutgoingStatus(docData.status);
+        if (docData.status === 'connected') {
+          stopCallRing(callId);
+        }
         if (docData.status === 'declined') {
+          stopCallRing(callId);
           onNoticeRef.current?.('Call declined.');
           cleanupResources(true);
           return;
         }
         if (docData.status === 'ended') {
+          stopCallRing(callId);
           cleanupResources(true);
           return;
         }
         if (docData.answer?.sdp && !remoteAnswerSetRef.current && pcRef.current) {
           remoteAnswerSetRef.current = true;
+          stopCallRing(callId);
           if (ringTimerRef.current !== null) {
             window.clearTimeout(ringTimerRef.current);
             ringTimerRef.current = null;
@@ -314,6 +332,7 @@ export function useWebRTCCall({
           try {
             await pcRef.current.setRemoteDescription(new RTCSessionDescription(docData.answer));
             await flushPendingCandidates(pcRef.current);
+            setOutgoingStatus('connected');
             setPhase('active');
             startDurationTimer();
           } catch {
@@ -353,7 +372,7 @@ export function useWebRTCCall({
     const incoming = incomingCall;
     if (!incoming || !incoming.offer?.sdp) return;
 
-    stopAllCallSounds();
+    stopCallRing(incoming.callId);
     setRingBlocked(false);
     handledCallIdsRef.current.add(incoming.callId);
     setIncomingCall(null);
@@ -471,44 +490,73 @@ export function useWebRTCCall({
   }, []);
 
   const retryRingtone = useCallback(() => {
+    const pending = incomingCall;
     void resumeAudioContext().then((running) => {
-      if (phaseRef.current !== 'incoming') return;
+      if (phaseRef.current !== 'incoming' || !pending) return;
       if (running) {
-        const result = startIncomingRingtone((blocked) => {
+        setRingBlocked(false);
+        void startIncomingRingtone(pending.callId, (blocked) => {
           setRingBlocked(blocked);
         });
-        setRingBlocked(result.blocked);
       } else {
         setRingBlocked(true);
       }
     });
-  }, []);
+  }, [incomingCall]);
 
-  // Manage distinct outgoing ringback and incoming ringtone cleanly by call phase
+  // Keep incoming call ringtone synced if user unlocks audio via any tap/key anywhere in app
   useEffect(() => {
-    if (phase === 'outgoing') {
+    if (phase !== 'incoming' || !incomingCall || incomingCall.status !== 'ringing') {
+      return undefined;
+    }
+    return subscribeAudioUnlock((unlocked) => {
+      if (
+        unlocked &&
+        phaseRef.current === 'incoming' &&
+        incomingCall.calleeUid === currentUid &&
+        incomingCall.status === 'ringing'
+      ) {
+        setRingBlocked(false);
+        void startIncomingRingtone(incomingCall.callId, (blocked) => {
+          setRingBlocked(blocked);
+        });
+      }
+    });
+  }, [phase, incomingCall, currentUid]);
+
+  // Manage distinct outgoing ringback and incoming ringtone strictly by callId & status === 'ringing'
+  useEffect(() => {
+    if (phase === 'outgoing' && activeCall?.callId && outgoingStatus === 'ringing') {
       setRingBlocked(false);
-      startOutgoingRingback();
+      void startOutgoingRingback(activeCall.callId);
       return () => {
-        stopAllCallSounds();
+        stopCallRing(activeCall.callId);
       };
     }
 
-    if (phase === 'incoming' && incomingCall && incomingCall.status === 'ringing') {
-      const result = startIncomingRingtone((blocked) => {
+    if (
+      phase === 'incoming' &&
+      incomingCall &&
+      incomingCall.calleeUid === currentUid &&
+      incomingCall.status === 'ringing'
+    ) {
+      const soundOn = isNotificationSoundEnabled();
+      if (soundOn && !isAudioUnlocked()) {
+        setRingBlocked(true);
+      }
+      void startIncomingRingtone(incomingCall.callId, (blocked) => {
         setRingBlocked(blocked);
       });
-      setRingBlocked(result.blocked);
       return () => {
-        stopAllCallSounds();
+        stopCallRing(incomingCall.callId);
         setRingBlocked(false);
       };
     }
 
-    stopAllCallSounds();
+    stopCallRing();
     setRingBlocked(false);
     return undefined;
-  }, [phase, incomingCall?.callId, incomingCall?.status]);
+  }, [phase, activeCall?.callId, outgoingStatus, incomingCall?.callId, incomingCall?.calleeUid, incomingCall?.status, currentUid]);
 
   // Trigger OS/PWA incoming call notification when app is hidden/backgrounded
   useEffect(() => {
