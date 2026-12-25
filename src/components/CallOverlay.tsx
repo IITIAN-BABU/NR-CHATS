@@ -13,6 +13,7 @@ import {
 import { formatNrNumber, getAvatarTone, getInitials } from '../lib/formatters';
 import type { CallDocument } from '../lib/webrtcSignaling';
 import type { ActiveCallSession, CallPhase } from '../hooks/useWebRTCCall';
+import { AudioDebugStrip } from './AudioDebugStrip';
 
 type SinkableMediaElement = HTMLMediaElement & {
   setSinkId?: (sinkId: string) => Promise<void>;
@@ -276,6 +277,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               <span>Accept</span>
             </button>
           </div>
+          <div className="mt-2.5">
+            <AudioDebugStrip darkSurface />
+          </div>
         </div>
       </div>
     );
@@ -395,6 +399,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <PhoneOff className="h-5 w-5" />
           </button>
         </div>
+        <div className="px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-slate-900/90 shrink-0 w-full">
+          <div className="max-w-md mx-auto">
+            <AudioDebugStrip darkSurface />
+          </div>
+        </div>
       </div>
     );
   }
@@ -460,6 +469,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <PhoneOff className="h-3.5 w-3.5" />
           </button>
         </div>
+      </div>
+      <div className="mt-1.5">
+        <AudioDebugStrip darkSurface />
       </div>
     </div>
   );

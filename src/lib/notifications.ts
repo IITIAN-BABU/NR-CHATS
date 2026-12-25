@@ -26,6 +26,7 @@ export function setNotificationSoundEnabled(enabled: boolean): void {
   } catch {
     // Ignore storage quota errors
   }
+  recordSoundEvent(enabled ? 'sound-toggle-on' : 'sound-toggle-off');
 }
 
 export function readLocalNotificationEnabled(uid: string): boolean {
@@ -95,7 +96,73 @@ export async function requestBrowserNotificationPermission(): Promise<
 let sharedAudioCtx: AudioContext | null = null;
 let audioUnlocked = false;
 let unlockListenersInstalled = false;
+let debugCallStatus = 'idle';
+let lastSoundEvent = 'none';
 const audioUnlockSubscribers = new Set<(unlocked: boolean) => void>();
+const audioDebugSubscribers = new Set<(state: AudioDebugState) => void>();
+
+export interface AudioDebugState {
+  audioUnlocked: boolean;
+  ctxState: AudioContextState | 'unavailable';
+  soundToggle: boolean;
+  activeCallStatus: string;
+  lastSoundEvent: string;
+}
+
+function formatDebugTime(): string {
+  try {
+    return new Date().toLocaleTimeString([], {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function getAudioDebugState(): AudioDebugState {
+  return {
+    audioUnlocked: isAudioUnlocked(),
+    ctxState: sharedAudioCtx ? sharedAudioCtx.state : 'unavailable',
+    soundToggle: isNotificationSoundEnabled(),
+    activeCallStatus: debugCallStatus,
+    lastSoundEvent,
+  };
+}
+
+function notifyAudioDebugChange(): void {
+  if (audioDebugSubscribers.size === 0) return;
+  const snapshot = getAudioDebugState();
+  audioDebugSubscribers.forEach((cb) => {
+    try {
+      cb(snapshot);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+function recordSoundEvent(event: string): void {
+  const stamp = formatDebugTime();
+  lastSoundEvent = stamp ? `${event} (${stamp})` : event;
+  notifyAudioDebugChange();
+}
+
+export function setAudioDebugCallStatus(status: string): void {
+  if (debugCallStatus === status) return;
+  debugCallStatus = status;
+  notifyAudioDebugChange();
+}
+
+export function subscribeAudioDebug(cb: (state: AudioDebugState) => void): () => void {
+  audioDebugSubscribers.add(cb);
+  cb(getAudioDebugState());
+  return () => {
+    audioDebugSubscribers.delete(cb);
+  };
+}
 
 function notifyAudioUnlockChange(unlocked: boolean): void {
   audioUnlockSubscribers.forEach((cb) => {
@@ -105,6 +172,7 @@ function notifyAudioUnlockChange(unlocked: boolean): void {
       // Ignore subscriber errors
     }
   });
+  notifyAudioDebugChange();
 }
 
 function getOrCreateAudioContext(): AudioContext | null {
@@ -155,9 +223,13 @@ export async function resumeAudioContext(): Promise<boolean> {
     const running = ctx.state === 'running';
     if (running !== audioUnlocked) {
       audioUnlocked = running;
+      if (running) recordSoundEvent('audio-unlocked');
       notifyAudioUnlockChange(running);
     } else if (running) {
       audioUnlocked = true;
+      notifyAudioDebugChange();
+    } else {
+      notifyAudioDebugChange();
     }
     return running;
   } catch {
@@ -285,6 +357,7 @@ export function stopCallRing(callId?: string): void {
   activeCallIdRef = null;
   activeRingMode = null;
   stopOscillatorSet(ringOscs);
+  recordSoundEvent('call-ring-stopped');
 }
 
 export function stopOutgoingRingback(callId?: string): void {
@@ -364,7 +437,10 @@ export async function startOutgoingRingback(callId: string): Promise<void> {
     };
 
     if (ctx.state === 'running') {
+      recordSoundEvent('outgoing-ringback-start');
       playPulse();
+    } else {
+      recordSoundEvent('outgoing-ringback-suspended');
     }
     ringIntervalRef = window.setInterval(playPulse, 3200);
   } catch {
@@ -471,7 +547,10 @@ export async function startIncomingRingtone(
     const blocked = !running || !audioUnlocked;
     onBlockedChange?.(blocked);
     if (!blocked) {
+      recordSoundEvent('incoming-ring-start');
       playRingPattern();
+    } else {
+      recordSoundEvent('incoming-ring-blocked');
     }
 
     ringIntervalRef = window.setInterval(playRingPattern, 2600);
@@ -489,9 +568,15 @@ export async function startIncomingRingtone(
 export async function playIncomingMessageSound(options?: { force?: boolean }): Promise<void> {
   const force = Boolean(options?.force);
   if (!force) {
-    if (!isNotificationSoundEnabled()) return;
+    if (!isNotificationSoundEnabled()) {
+      recordSoundEvent('chime-skipped-sound-off');
+      return;
+    }
     // Never let a message chime cancel, overwrite, or overlap an active call ringtone
-    if (isCallRingActive()) return;
+    if (isCallRingActive()) {
+      recordSoundEvent('chime-skipped-call-ring-active');
+      return;
+    }
   }
 
   try {
@@ -501,16 +586,21 @@ export async function playIncomingMessageSound(options?: { force?: boolean }): P
       try {
         await ctx.resume();
       } catch {
+        recordSoundEvent('chime-blocked-suspended');
         return;
       }
     }
-    if (ctx.state !== 'running') return;
+    if (ctx.state !== 'running') {
+      recordSoundEvent('chime-blocked-suspended');
+      return;
+    }
     if (!audioUnlocked) {
       audioUnlocked = true;
       notifyAudioUnlockChange(true);
     }
     // Re-check after await in case a call started ringing in the meantime
     if (!force && (isCallRingActive() || !isNotificationSoundEnabled())) return;
+    recordSoundEvent('message-chime');
 
     const now = ctx.currentTime;
     const playTone = (
@@ -580,6 +670,7 @@ export function showBrowserNotification(
     badge: '/pwa-192x192.png',
     tag,
     renotify: false,
+    silent: false,
     data: { chatId: chatId || '', messageId: messageId || '' },
   };
 
@@ -661,6 +752,7 @@ export function showCallNotification(
     badge: '/pwa-192x192.png',
     tag: `nr-call-${callId}`,
     renotify: true,
+    silent: false,
     requireInteraction: true,
     vibrate: [300, 150, 300],
     data: { callId },

@@ -37,6 +37,7 @@ import type {
   ViewportMode,
 } from '../types/chat';
 import { LegalModal, type LegalTab } from './LegalModal';
+import { AudioDebugStrip } from './AudioDebugStrip';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle, ViewportSwitcher } from './ViewportControls';
 
@@ -535,6 +536,8 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                     </button>
                   )}
                 </div>
+
+                <AudioDebugStrip />
               </div>
 
               {/* Legal links */}

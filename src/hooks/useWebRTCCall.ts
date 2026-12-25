@@ -7,6 +7,7 @@ import {
   isAudioUnlocked,
   isNotificationSoundEnabled,
   resumeAudioContext,
+  setAudioDebugCallStatus,
   showCallNotification,
   startIncomingRingtone,
   startOutgoingRingback,
@@ -523,6 +524,19 @@ export function useWebRTCCall({
       }
     });
   }, [phase, incomingCall, currentUid]);
+
+  // Sync activeCallStatus to the singleton audio debug state
+  useEffect(() => {
+    if (phase === 'idle') {
+      setAudioDebugCallStatus('idle');
+    } else if (phase === 'outgoing') {
+      setAudioDebugCallStatus(outgoingStatus ? `outgoing-${outgoingStatus}` : 'outgoing-setup');
+    } else if (phase === 'incoming') {
+      setAudioDebugCallStatus(incomingCall ? `incoming-${incomingCall.status}` : 'incoming');
+    } else {
+      setAudioDebugCallStatus(connectionState === 'connected' ? 'connected' : `active-${connectionState}`);
+    }
+  }, [phase, outgoingStatus, incomingCall?.status, connectionState]);
 
   // Manage distinct outgoing ringback and incoming ringtone strictly by callId & status === 'ringing'
   useEffect(() => {
